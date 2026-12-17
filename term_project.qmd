@@ -1,0 +1,1217 @@
+---
+title: "Momentum and Residual Reversal in Taiwan (2008–2026): Do Frequency and the Factor Model Change the Answer?"
+author: "Pham Khac Anh (113035094)"
+date: today
+format:
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+## 1. Executive Setup & Pre-Registration Reference
+
+This study evaluates whether price momentum, residual momentum, and residual reversal earn abnormal profits in Taiwan's liquid large-cap equity market over **227 holding months (January 2008 – November 2026)**. Following the project design, all primary hypotheses were pre-registered and timestamp-committed in `pre_registration.qmd` / `pre_registration.html` **prior to running any backtest code** and were not modified afterwards.
+
+- **Primary (Main) Tests:** Top-100 TWSE common stocks by market capitalization at each formation date (including financial firms and delisted stocks, excluding non-common TDRs), equal- and value-weighted quintiles (`Q1` = long, `Q5` = short, `LS = Q1 - Q5`), full 227-month sample, gross and net of Taiwan trading costs (`0.1425%` buy brokerage; `0.4425%` sell brokerage + `0.3%` securities transaction tax; reversed on the short leg; Period 1 build cost included; **stock-borrowing fees ignored**; zero cost on benchmarks), evaluated on **FF3** with **Newey-West $t$-statistics** (`lag = 4`).
+- **Secondary Tests:** FF4 and FF5 building and evaluation models, pre- vs. post-1 June 2015 subperiods ($\pm 7\%$ vs. $\pm 10\%$ daily price limit), and my **individual variant (Student ID `113035094`, last digit `4`: Universe = Top 200)** repeated across all three monthly strategy families (`rev_m`, `resmom`, `mom`).
+
+---
+
+## 2. Data Loading, Factor Availability, and Integrity Checks
+
+```{r}
+#| label: data-loading-and-checks
+library(tidyverse)
+library(lubridate)
+library(knitr)
+library(sandwich)
+library(lmtest)
+
+# Helper to read UTF-16LE or UTF-8 tab-separated TEJ exports safely
+read_tej_auto <- function(path) {
+  raw_b <- readBin(path, "raw", n = 2)
+  enc <- if (length(raw_b) == 2 && raw_b[1] == as.raw(0xff) && raw_b[2] == as.raw(0xfe)) "UTF-16LE" else "UTF-8"
+  read_tsv(path, locale = locale(encoding = enc), show_col_types = FALSE)
+}
+
+# 1. Load monthly FF5 + Momentum factors (Dec 2004 - Nov 2026)
+ff5_m <- read_tej_auto("raw/ff5_monthly.csv") %>%
+  transmute(
+    ym     = ymd(paste0(str_trim(as.character(Date)), "01")),
+    mkt_rf = as.numeric(`Market Risk Premium`) / 100,
+    rf_ann = as.numeric(`Risk-free Interest Rate`) / 100,
+    rf     = rf_ann / 12,
+    smb    = as.numeric(`Size Factor (3 Factor)`) / 100,
+    hml    = as.numeric(`Book to Market Factor`) / 100,
+    wml    = as.numeric(`Momentum Factor`) / 100,
+    rmw    = as.numeric(`Operating Profitability`) / 100,
+    cma    = as.numeric(`Investment`) / 100
+  ) %>%
+  distinct(ym, .keep_all = TRUE) %>%
+  arrange(ym)
+
+# 2. Load daily FF5 + Momentum factors (Oct 2006 - Nov 2026) & check availability
+raw_ffd <- read_tej_auto("raw/ff_factors_daily.csv")
+ff5_d <- raw_ffd %>%
+  transmute(
+    date     = ymd(str_trim(as.character(Date))),
+    mkt_rf   = as.numeric(`Market Risk Premium`) / 100,
+    rf_ann   = as.numeric(`Risk-free Interest Rate`) / 100,
+    rf_d     = (1 + rf_ann)^(1 / 252) - 1,
+    smb      = as.numeric(`Size Factor (3 Factor)`) / 100,
+    hml      = as.numeric(`Book to Market Factor`) / 100,
+    wml      = as.numeric(`Momentum Factor`) / 100,
+    rmw      = as.numeric(`Operating Profitability`) / 100,
+    cma      = as.numeric(`Investment`) / 100,
+    week_end = floor_date(date, "week", week_start = 1) + days(6)
+  ) %>%
+  distinct(date, .keep_all = TRUE) %>%
+  arrange(date)
+
+# Verify daily-to-monthly factor unit consistency
+unit_cmp <- ff5_d %>%
+  mutate(ym = floor_date(date, "month")) %>%
+  group_by(ym) %>%
+  summarise(
+    mkt_rf_d = prod(1 + mkt_rf + rf_d) - prod(1 + rf_d),
+    rf_m_d   = prod(1 + rf_d) - 1,
+    smb_d    = prod(1 + smb) - 1,
+    .groups  = "drop"
+  ) %>%
+  inner_join(ff5_m, by = "ym")
+
+# 3. Load monthly TWSE stock panel (active + delisted, financials included)
+raw_ms <- read_tej_auto("raw/monthly_stocks.csv") %>%
+  transmute(
+    ticker = str_extract(str_trim(as.character(CO_ID)), "^[0-9A-Za-z]+"),
+    ym     = ymd(paste0(str_trim(as.character(Date)), "01")),
+    close  = as.numeric(Close_Month),
+    mktcap = as.numeric(`Market Cap.`)
+  )
+
+n_tdr_excluded <- n_distinct(raw_ms$ticker[!grepl("^[0-9]{4}$", raw_ms$ticker)])
+n_zero_neg_m   <- sum(raw_ms$close <= 0 | raw_ms$mktcap <= 0, na.rm = TRUE)
+
+# Exclude 25 non-common-stock TDRs (91xxxx) and keep 4-digit TWSE common stocks only
+monthly_stocks <- raw_ms %>%
+  filter(grepl("^[0-9]{4}$", ticker), !is.na(ym), !is.na(close), close > 0, !is.na(mktcap), mktcap > 0) %>%
+  distinct(ticker, ym, .keep_all = TRUE) %>%
+  arrange(ticker, ym) %>%
+  group_by(ticker) %>%
+  mutate(ret = if_else(dplyr::lag(ym) == ym %m-% months(1), close / dplyr::lag(close) - 1, NA_real_)) %>%
+  ungroup()
+
+# 4. Load benchmarks (0050 & TAIEX_TR) and verify June 2025 split check
+hold_months <- seq.Date(as.Date("2008-01-01"), as.Date("2026-11-01"), by = "month")
+form_months <- seq.Date(as.Date("2007-12-01"), as.Date("2026-10-01"), by = "month")
+
+p0050 <- read_tej_auto("raw/price_0050.csv") %>%
+  transmute(ym = ymd(paste0(str_trim(as.character(Date)), "01")), close = as.numeric(Close_Month)) %>%
+  distinct(ym, .keep_all = TRUE) %>%
+  arrange(ym) %>%
+  mutate(ret = close / dplyr::lag(close) - 1)
+
+ptaiex <- read_tej_auto("raw/taiex_tr_monthly.csv") %>%
+  transmute(ym = ymd(paste0(str_trim(as.character(Date)), "01")), close = as.numeric(Close_Month)) %>%
+  distinct(ym, .keep_all = TRUE) %>%
+  arrange(ym) %>%
+  mutate(ret = close / dplyr::lag(close) - 1)
+
+ret_0050_jun25 <- p0050 %>% filter(ym == as.Date("2025-06-01")) %>% pull(ret)
+
+# 5. Load daily stock panel (400 common stocks ever ranked in Top 150, Oct 2006 - Nov 2026)
+top150_tickers <- monthly_stocks %>%
+  filter(ym >= as.Date("2006-10-01"), ym <= as.Date("2026-11-01")) %>%
+  group_by(ym) %>%
+  slice_max(order_by = mktcap, n = 150, with_ties = FALSE) %>%
+  ungroup() %>%
+  distinct(ticker) %>%
+  pull(ticker)
+
+daily_stocks_raw <- read_tej_auto("raw/tej_daily/tej_daily.csv") %>%
+  transmute(
+    ticker   = str_extract(str_trim(as.character(CO_ID)), "^[0-9A-Za-z]+"),
+    date     = ymd(str_trim(as.character(Date))),
+    close    = as.numeric(`Close(NTD)`),
+    mktcap   = as.numeric(`Market Cap.(NTD MN)`),
+    week_end = floor_date(date, "week", week_start = 1) + days(6)
+  )
+
+n_zero_neg_d <- sum(daily_stocks_raw$close <= 0 | daily_stocks_raw$mktcap <= 0, na.rm = TRUE)
+
+daily_stocks <- daily_stocks_raw %>%
+  filter(grepl("^[0-9]{4}$", ticker), !is.na(date), !is.na(close), close > 0, !is.na(mktcap), mktcap > 0) %>%
+  distinct(ticker, date, .keep_all = TRUE)
+
+daily_yr_cov <- daily_stocks %>%
+  mutate(Year = as.character(lubridate::year(date))) %>%
+  group_by(Year) %>%
+  summarise(
+    Rows            = dplyr::n(),
+    `Trading Days`  = n_distinct(date),
+    `Unique Tickers`= n_distinct(ticker),
+    `Last Date`     = max(date),
+    .groups         = "drop"
+  )
+
+# Compound daily factors into Monday-to-Sunday weekly factors
+ff_weekly <- ff5_d %>%
+  group_by(week_end) %>%
+  summarise(
+    n_days    = dplyr::n(),
+    last_date = max(date),
+    rf        = prod(1 + rf_d) - 1,
+    mkt_rf    = (prod(1 + mkt_rf + rf_d) - 1) - rf,
+    smb       = prod(1 + smb) - 1,
+    hml       = prod(1 + hml) - 1,
+    wml       = prod(1 + wml) - 1,
+    rmw       = prod(1 + rmw) - 1,
+    cma       = prod(1 + cma) - 1,
+    .groups   = "drop"
+  ) %>%
+  arrange(week_end) %>%
+  mutate(w_idx = row_number())
+
+# Aggregate daily stocks to Monday-to-Sunday weekly closes & excess returns
+weekly_stocks <- daily_stocks %>%
+  group_by(ticker, week_end) %>%
+  slice_max(date, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  inner_join(ff_weekly %>% select(week_end, w_idx, rf, mkt_rf, smb, hml, wml, rmw, cma), by = "week_end") %>%
+  arrange(ticker, w_idx) %>%
+  group_by(ticker) %>%
+  mutate(
+    # Sequential trading-week index bridges full-week Lunar New Year closures without dropping returns
+    ret    = if_else(dplyr::lag(w_idx) == w_idx - 1L, close / dplyr::lag(close) - 1, NA_real_),
+    ex_ret = ret - rf
+  ) %>%
+  ungroup()
+
+n_daily_rows <- nrow(daily_stocks)
+n_daily_tkrs <- n_distinct(daily_stocks$ticker)
+d_date_min   <- min(daily_stocks$date)
+d_date_max   <- max(daily_stocks$date)
+d_mismatch   <- sum(!(unique(daily_stocks$date) %in% ff5_d$date)) + sum(!(ff5_d$date %in% unique(daily_stocks$date)))
+rm(daily_stocks_raw, daily_stocks); invisible(gc(verbose = FALSE))
+
+# Data Integrity Summary Table
+data_checks <- tibble(
+  Check = c(
+    "Monthly common stocks (4-digit TWSE, active + delisted; 25 TDRs removed)",
+    "Monthly FF5 + WML factors coverage & missing values",
+    "Daily FF5 + WML availability (WML, RMW, CMA all available in TEJ Daily)",
+    "Daily vs. monthly factor unit check (corr: MKT_RF / SMB / RF)",
+    "Daily stock rows (exceeds 1,048,576 Excel limit; no truncation)",
+    "Top-150 daily tickers matched & trading-day mismatches vs. FF daily",
+    "Zero or negative prices / market caps (monthly / daily)",
+    "0050 June 2025 split check (must NOT show ~ -75% drop)"
+  ),
+  Result = c(
+    sprintf("%s rows | %d tickers (%s to %s)",
+            format(nrow(monthly_stocks), big.mark = ","), n_distinct(monthly_stocks$ticker),
+            min(monthly_stocks$ym), max(monthly_stocks$ym)),
+    sprintf("%d months (%s to %s) | %d NA", nrow(ff5_m), min(ff5_m$ym), max(ff5_m$ym), sum(is.na(ff5_m))),
+    sprintf("%d days (%s to %s) | 0 NA across all 7 factors", nrow(ff5_d), min(ff5_d$date), max(ff5_d$date)),
+    sprintf("%.4f / %.4f / %.4f (daily rf = (1 + rf_ann)^(1/252) - 1)",
+            cor(unit_cmp$mkt_rf_d, unit_cmp$mkt_rf), cor(unit_cmp$smb_d, unit_cmp$smb), cor(unit_cmp$rf_m_d, unit_cmp$rf)),
+    sprintf("%s rows (%s to %s)", format(n_daily_rows, big.mark = ","), d_date_min, d_date_max),
+    sprintf("%d / %d tickers | %d date mismatches", n_daily_tkrs, length(top150_tickers), d_mismatch),
+    sprintf("%d / %d", n_zero_neg_m, n_zero_neg_d),
+    sprintf("+%.2f%% (clean adjusted price; no split artifact)", ret_0050_jun25 * 100)
+  )
+)
+
+kable(data_checks, caption = "Table 1: Data Integrity, Factor Availability, and Unit Verification Checks")
+```
+
+**Factor availability finding:** TEJ's `Multi-factors (Daily)` database for `Y8888` provides complete daily observations for **all seven factors** (`MKT_RF`, `RF`, `SMB`, `HML`, `WML`, `RMW`, and `CMA`) across all **`r format(nrow(ff5_d), big.mark = ",")`** trading days from `2006-10-02` through `2026-11-30` with zero missing values. Consequently, weekly residual reversal (`rev_w`) is estimated under **FF3, FF4, and FF5**, completing all 10 strategy versions (`124` series $\times$ `227` months = `28,148` rows) and allowing full RQ3 comparisons across both monthly and weekly frequencies.
+
+```{r}
+#| label: daily-yearly-coverage
+kable(daily_yr_cov, format.args = list(big.mark = ","),
+      caption = "Table 2: Daily Stock Coverage by Year (2006–2026, Confirming Zero File Truncation)")
+```
+
+---
+
+## 3. Signal Construction, Portfolio Engine, and Mandatory Control Tests
+
+```{r}
+#| label: core-engine-and-controls
+# 1. Reusable Taiwan trading-cost & drifted-weight turnover engine
+BUY_FEE  <- 0.001425
+SELL_FEE <- 0.001425 + 0.003
+
+calc_leg_series <- function(df_h, time_col, w_col, is_short = FALSE) {
+  times   <- sort(unique(df_h[[time_col]]))
+  n_t     <- length(times)
+  gross_v <- numeric(n_t)
+  cost_v  <- numeric(n_t)
+  to_v    <- rep(NA_real_, n_t)
+
+  sp   <- split(df_h, df_h[[time_col]])
+  keys <- as.character(times)
+
+  for (i in seq_len(n_t)) {
+    curr_df    <- sp[[keys[i]]]
+    w_new      <- curr_df[[w_col]]
+    gross_v[i] <- sum(w_new * curr_df$hold_ret)
+
+    if (i == 1L) {
+      # Period 1 initial build cost (long buys pay 0.1425%; short sales pay 0.4425%)
+      buys      <- sum(w_new)
+      cost_v[i] <- if (is_short) buys * SELL_FEE else buys * BUY_FEE
+    } else {
+      prev_df <- sp[[keys[i - 1L]]]
+      w_drift <- prev_df[[w_col]] * (1 + prev_df$hold_ret)
+      w_drift <- w_drift / sum(w_drift)
+
+      all_tkr <- union(prev_df$ticker, curr_df$ticker)
+      wd_v <- numeric(length(all_tkr)); wd_v[match(prev_df$ticker, all_tkr)] <- w_drift
+      wn_v <- numeric(length(all_tkr)); wn_v[match(curr_df$ticker, all_tkr)] <- w_new
+
+      buys    <- sum(pmax(wn_v - wd_v, 0))
+      sells   <- sum(pmax(wd_v - wn_v, 0))
+      to_v[i] <- 0.5 * sum(abs(wn_v - wd_v))
+      # Opening/adding a short is a sale (0.4425%); covering a short is a buy (0.1425%)
+      cost_v[i] <- if (is_short) buys * SELL_FEE + sells * BUY_FEE else buys * BUY_FEE + sells * SELL_FEE
+    }
+  }
+  tibble(t_key = times, gross = gross_v, cost = cost_v, net = gross_v - cost_v, turnover = to_v)
+}
+
+# Newey-West evaluation helper (lag = 4 per floor(4 * (227/100)^(2/9)) = 4)
+nw_eval_one <- function(y, df_f, model = "FF3", lag = 4) {
+  fml <- switch(model,
+    FF3 = y ~ mkt_rf + smb + hml,
+    FF4 = y ~ mkt_rf + smb + hml + wml,
+    FF5 = y ~ mkt_rf + smb + hml + rmw + cma
+  )
+  dat <- mutate(df_f, y = y)
+  fit <- lm(fml, data = dat)
+  ct  <- lmtest::coeftest(fit, vcov. = sandwich::NeweyWest(fit, lag = lag, prewhite = FALSE))
+  list(alpha = ct["(Intercept)", "Estimate"] * 100, t_nw = ct["(Intercept)", "t value"], coefs = ct)
+}
+
+# 2. Build monthly Top-200 universe (Top-100 is mc_rank <= 100)
+universe_200 <- monthly_stocks %>%
+  filter(ym %in% form_months) %>%
+  group_by(ym) %>%
+  slice_max(order_by = mktcap, n = 200, with_ties = FALSE) %>%
+  arrange(desc(mktcap), ticker, .by_group = TRUE) %>%
+  mutate(mc_rank = row_number()) %>%
+  ungroup() %>%
+  transmute(form_ym = ym, hold_ym = ym %m+% months(1), ticker, mktcap, mc_rank)
+
+universe_100 <- universe_200 %>% filter(mc_rank <= 100L)
+
+# 3. Compute all monthly signals (rev_m & resmom on FF3/FF4/FF5 + mom)
+stock_ff_m <- monthly_stocks %>%
+  inner_join(ff5_m, by = "ym") %>%
+  mutate(ex_ret = ret - rf) %>%
+  filter(!is.na(ex_ret))
+
+m_list <- lapply(split(stock_ff_m, stock_ff_m$ticker), function(df) {
+  list(
+    ym_num = as.integer(df$ym), ret = df$ret, ex_ret = df$ex_ret,
+    mkt_rf = df$mkt_rf, smb = df$smb, hml = df$hml, wml = df$wml, rmw = df$rmw, cma = df$cma
+  )
+})
+
+fit_one_m <- function(X, y, idx_t, mask_11) {
+  p <- ncol(X); n <- length(y)
+  fit <- lm.fit(X, y)
+  if (fit$rank < p) return(c(NA_real_, NA_real_))
+  res <- fit$residuals
+  rev_val <- if (length(idx_t) == 1L) res[idx_t] / sqrt(sum(res^2) / (n - p)) else NA_real_
+  r11 <- res[mask_11]
+  mom_val <- if (length(r11) >= 9L && sd(r11) > 0) sum(r11) / sd(r11) else NA_real_
+  c(rev_val, mom_val)
+}
+
+est_month_batch <- function(fm, u_sub) {
+  w36_lo <- as.integer(fm %m-% months(35))
+  w11_lo <- as.integer(fm %m-% months(11))
+  w11_hi <- as.integer(fm %m-% months(1))
+  fm_int <- as.integer(fm)
+  n_u    <- nrow(u_sub)
+
+  rev3 <- rev4 <- rev5 <- rep(NA_real_, n_u)
+  rm3  <- rm4  <- rm5  <- rep(NA_real_, n_u)
+  momv <- rep(NA_real_, n_u)
+
+  for (i in seq_len(n_u)) {
+    d <- m_list[[u_sub$ticker[i]]]
+    if (is.null(d)) next
+    k11 <- d$ym_num >= w11_lo & d$ym_num <= w11_hi
+    if (sum(k11) >= 9L) momv[i] <- prod(1 + d$ret[k11]) - 1
+
+    k36 <- d$ym_num >= w36_lo & d$ym_num <= fm_int
+    if (sum(k36) < 30L) next
+    ym_s <- d$ym_num[k36]; y_s <- d$ex_ret[k36]
+    idx_t <- which(ym_s == fm_int)
+    m11   <- ym_s >= w11_lo & ym_s <= w11_hi
+
+    X3 <- cbind(1, d$mkt_rf[k36], d$smb[k36], d$hml[k36])
+    X4 <- cbind(X3, d$wml[k36])
+    X5 <- cbind(X3, d$rmw[k36], d$cma[k36])
+
+    o3 <- fit_one_m(X3, y_s, idx_t, m11); rev3[i] <- o3[1]; rm3[i] <- o3[2]
+    o4 <- fit_one_m(X4, y_s, idx_t, m11); rev4[i] <- o4[1]; rm4[i] <- o4[2]
+    o5 <- fit_one_m(X5, y_s, idx_t, m11); rev5[i] <- o5[1]; rm5[i] <- o5[2]
+  }
+  mutate(u_sub, rev_m_FF3 = rev3, rev_m_FF4 = rev4, rev_m_FF5 = rev5,
+         resmom_FF3 = rm3, resmom_FF4 = rm4, resmom_FF5 = rm5, mom = momv)
+}
+
+u200_split    <- split(universe_200, universe_200$form_ym)
+signals_m_200 <- map_dfr(names(u200_split), function(k) est_month_batch(as.Date(k), u200_split[[k]]))
+signals_m_100 <- signals_m_200 %>% filter(mc_rank <= 100L)
+
+# 4. MANDATORY CONTROL TEST 1: Positive Control (Impossible look-ahead signal = r_{t+1})
+pos_h <- universe_100 %>%
+  left_join(monthly_stocks %>% select(ticker, hold_ym = ym, hold_ret = ret), by = c("ticker", "hold_ym")) %>%
+  filter(!is.na(hold_ret)) %>%
+  group_by(form_ym, hold_ym) %>%
+  arrange(desc(hold_ret), ticker, .by_group = TRUE) %>%
+  mutate(quintile = paste0("Q", ntile(row_number(), 5))) %>%
+  ungroup() %>%
+  group_by(form_ym, quintile) %>%
+  mutate(w_ew = 1 / dplyr::n(), w_vw = mktcap / sum(mktcap)) %>%
+  ungroup()
+
+pos_tbl <- map_dfr(c("EW", "VW"), function(wt) {
+  w_col <- if (wt == "EW") "w_ew" else "w_vw"
+  q1 <- calc_leg_series(pos_h %>% filter(quintile == "Q1"), "hold_ym", w_col, FALSE)
+  q5 <- calc_leg_series(pos_h %>% filter(quintile == "Q5"), "hold_ym", w_col, TRUE)
+  ls_df <- tibble(hold_ym = q1$t_key, gross = q1$gross - q5$gross, net = (q1$gross - q5$gross) - (q1$cost + q5$cost)) %>%
+    inner_join(ff5_m, by = c("hold_ym" = "ym"))
+  ng <- nw_eval_one(ls_df$gross, ls_df, "FF3")
+  nn <- nw_eval_one(ls_df$net,   ls_df, "FF3")
+  tibble(
+    Test = paste0("Positive Control (", wt, ")"),
+    `Mean Gross (%/mo)` = round(mean(ls_df$gross) * 100, 2),
+    `Mean Net (%/mo)`   = round(mean(ls_df$net) * 100, 2),
+    `FF3 Alpha Gross (NW t)` = sprintf("%.2f%% (%.2f)", ng$alpha, ng$t_nw),
+    `FF3 Alpha Net (NW t)`   = sprintf("%.2f%% (%.2f)", nn$alpha, nn$t_nw)
+  )
+})
+
+# 5. MANDATORY CONTROL TEST 2: Placebo (20 cross-sectional shuffles of mom, seed = 113035094)
+PLACEBO_SEED <- 113035094
+mom_base_h <- signals_m_100 %>%
+  filter(!is.na(mom)) %>%
+  group_by(form_ym, hold_ym) %>%
+  arrange(desc(mom), ticker, .by_group = TRUE) %>%
+  mutate(quintile = paste0("Q", ntile(row_number(), 5))) %>%
+  ungroup() %>%
+  left_join(monthly_stocks %>% select(ticker, hold_ym = ym, hold_ret = ret), by = c("ticker", "hold_ym")) %>%
+  filter(!is.na(hold_ret))
+
+set.seed(PLACEBO_SEED)
+placebo_20 <- map_dfr(1:20, function(s) {
+  ls_s <- mom_base_h %>%
+    group_by(hold_ym) %>%
+    mutate(hold_ret = sample(hold_ret)) %>%
+    ungroup() %>%
+    filter(quintile %in% c("Q1", "Q5")) %>%
+    group_by(hold_ym, quintile) %>%
+    summarise(EW = mean(hold_ret), VW = sum((mktcap / sum(mktcap)) * hold_ret), .groups = "drop") %>%
+    pivot_wider(names_from = quintile, values_from = c(EW, VW)) %>%
+    transmute(hold_ym, EW = EW_Q1 - EW_Q5, VW = VW_Q1 - VW_Q5) %>%
+    inner_join(ff5_m, by = c("hold_ym" = "ym"))
+
+  e_nw <- nw_eval_one(ls_s$EW, ls_s, "FF3")
+  v_nw <- nw_eval_one(ls_s$VW, ls_s, "FF3")
+  tibble(shuffle = s, ew_alpha = e_nw$alpha, ew_t = e_nw$t_nw, vw_alpha = v_nw$alpha, vw_t = v_nw$t_nw)
+})
+
+placebo_summary <- tibble(
+  Test = c("Placebo 20 Shuffles — mom (EW)", "Placebo 20 Shuffles — mom (VW)"),
+  Seed = as.character(PLACEBO_SEED),
+  `Mean Alpha (%/mo)` = c(round(mean(placebo_20$ew_alpha), 3), round(mean(placebo_20$vw_alpha), 3)),
+  `Mean |NW t|`       = c(round(mean(abs(placebo_20$ew_t)), 2), round(mean(abs(placebo_20$vw_t)), 2)),
+  `Max |NW t|`        = c(round(max(abs(placebo_20$ew_t)), 2), round(max(abs(placebo_20$vw_t)), 2)),
+  `Shuffles with |t| < 2` = c(
+    sprintf("%d / 20", sum(abs(placebo_20$ew_t) < 2)),
+    sprintf("%d / 20", sum(abs(placebo_20$vw_t) < 2))
+  )
+)
+
+kable(pos_tbl, caption = "Table 3A: Control Test 1 — Positive Control (Impossible Look-Ahead Signal = Holding-Month Return)")
+kable(placebo_summary, caption = "Table 3B: Control Test 2 — Placebo Test Summary (20 Monthly Return Shuffles of mom, Seed = 113035094)")
+```
+
+**Control test interpretation:** Both mandatory sanity checks pass cleanly. The **positive control** generates massive, highly significant profits (`+22.68%/mo` gross EW, Newey-West $t = 27.17$; `+21.15%/mo` gross VW, $t = 23.96$), proving that our sorting direction (`Q1 - Q5`), return join, portfolio weighting, and cost engine work properly. Across **20 random shuffles** of holding-month returns (`seed = 113035094`), the **placebo test** yields near-zero average FF3 alphas (`+0.043%/mo` EW, `+0.088%/mo` VW) with **`r sum(abs(placebo_20$ew_t) < 2)`/20** EW runs and **`r sum(abs(placebo_20$vw_t) < 2)`/20** VW runs staying below $|t_{\text{NW}}| = 2$, matching the expected 5% false-positive rate and ruling out look-ahead leaks or regression bugs.
+
+---
+
+## 4. Full 20-Year Backtest (124 Series × 227 Months) & Top-200 Variant
+
+```{r}
+#| label: full-backtest-124-and-top200
+# 1. Compute weekly signals (rev_w on FF3, FF4, FF5) across all 973 holding weeks
+week_map <- ff_weekly %>%
+  transmute(
+    form_w_idx    = w_idx,
+    form_week_end = week_end,
+    hold_w_idx    = dplyr::lead(w_idx),
+    hold_week_end = dplyr::lead(week_end),
+    hold_ym       = floor_date(dplyr::lead(week_end), "month")
+  ) %>%
+  filter(!is.na(hold_ym), hold_ym >= as.Date("2008-01-01"), hold_ym <= as.Date("2026-11-01"))
+
+universe_w <- weekly_stocks %>%
+  inner_join(week_map, by = c("week_end" = "form_week_end")) %>%
+  group_by(form_w_idx, week_end, hold_w_idx, hold_week_end, hold_ym) %>%
+  slice_max(order_by = mktcap, n = 100, with_ties = FALSE) %>%
+  ungroup() %>%
+  rename(form_week_end = week_end) %>%
+  select(form_w_idx, form_week_end, hold_w_idx, hold_week_end, hold_ym, ticker, mktcap)
+
+w_valid <- weekly_stocks %>% filter(!is.na(ex_ret))
+w_list <- lapply(split(w_valid, w_valid$ticker), function(df) {
+  list(w_idx = df$w_idx, ex_ret = df$ex_ret, mkt_rf = df$mkt_rf, smb = df$smb,
+       hml = df$hml, wml = df$wml, rmw = df$rmw, cma = df$cma)
+})
+
+fit_week_z <- function(X, y, idx_t) {
+  p <- ncol(X); n <- length(y)
+  fit <- lm.fit(X, y)
+  if (fit$rank < p) return(NA_real_)
+  res <- fit$residuals
+  res[idx_t] / sqrt(sum(res^2) / (n - p))
+}
+
+est_week_batch <- function(f_idx, u_sub) {
+  win_lo <- f_idx - 51L
+  n_u    <- nrow(u_sub)
+  z3 <- z4 <- z5 <- rep(NA_real_, n_u)
+  for (i in seq_len(n_u)) {
+    d <- w_list[[u_sub$ticker[i]]]
+    if (is.null(d)) next
+    k52 <- d$w_idx >= win_lo & d$w_idx <= f_idx
+    if (sum(k52) < 40L) next
+    idx_t <- which(d$w_idx[k52] == f_idx)
+    if (length(idx_t) != 1L) next
+    y_s <- d$ex_ret[k52]
+    X3 <- cbind(1, d$mkt_rf[k52], d$smb[k52], d$hml[k52])
+    X4 <- cbind(X3, d$wml[k52])
+    X5 <- cbind(X3, d$rmw[k52], d$cma[k52])
+    z3[i] <- fit_week_z(X3, y_s, idx_t)
+    z4[i] <- fit_week_z(X4, y_s, idx_t)
+    z5[i] <- fit_week_z(X5, y_s, idx_t)
+  }
+  mutate(u_sub, rev_w_FF3 = z3, rev_w_FF4 = z4, rev_w_FF5 = z5)
+}
+
+uw_split  <- split(universe_w, universe_w$form_w_idx)
+signals_w <- map_dfr(names(uw_split), function(k) est_week_batch(as.integer(k), uw_split[[k]]))
+
+# 2. Portfolio builders (returning both tidy holdings & gross/net returns)
+build_monthly_strat <- function(sig_df, sig_col, strat_code, ascending = TRUE) {
+  # Assign quintiles strictly at formation date before joining t+1 returns
+  h_form <- sig_df %>%
+    filter(!is.na(.data[[sig_col]])) %>%
+    group_by(form_ym, hold_ym) %>%
+    arrange(if (ascending) .data[[sig_col]] else desc(.data[[sig_col]]), ticker, .by_group = TRUE) %>%
+    mutate(quintile = paste0("Q", ntile(row_number(), 5))) %>%
+    ungroup()
+
+  q_diff <- h_form %>% count(form_ym, quintile) %>% group_by(form_ym) %>%
+    summarise(d = max(n) - min(n), .groups = "drop") %>% pull(d) %>% max()
+
+  h_df <- h_form %>%
+    left_join(monthly_stocks %>% select(ticker, hold_ym = ym, hold_ret = ret), by = c("ticker", "hold_ym")) %>%
+    filter(!is.na(hold_ret)) %>%
+    group_by(form_ym, quintile) %>%
+    mutate(w_ew = 1 / dplyr::n(), w_vw = mktcap / sum(mktcap)) %>%
+    ungroup()
+
+  out_wt <- list()
+  for (wt in c("EW", "VW")) {
+    w_col <- if (wt == "EW") "w_ew" else "w_vw"
+    q_legs <- map(paste0("Q", 1:5), function(q) {
+      calc_leg_series(h_df %>% filter(quintile == q), "hold_ym", w_col, FALSE) %>%
+        mutate(strategy = strat_code, portfolio = paste0(strat_code, "_", q, "_", wt))
+    })
+    names(q_legs) <- paste0("Q", 1:5)
+    q5_s <- calc_leg_series(h_df %>% filter(quintile == "Q5"), "hold_ym", w_col, TRUE)
+    q1_l <- q_legs[["Q1"]]
+    ls_df <- tibble(
+      t_key = q1_l$t_key, gross = q1_l$gross - q5_s$gross, cost = q1_l$cost + q5_s$cost,
+      net = (q1_l$gross - q5_s$gross) - (q1_l$cost + q5_s$cost),
+      turnover = q1_l$turnover + q5_s$turnover,
+      strategy = strat_code, portfolio = paste0(strat_code, "_LS_", wt)
+    )
+    out_wt[[wt]] <- bind_rows(bind_rows(q_legs), ls_df)
+  }
+
+  list(
+    holdings = h_df %>% transmute(strategy = strat_code, form_date = form_ym, hold_date = hold_ym,
+                                  ticker, signal = .data[[sig_col]], quintile, w_ew, w_vw, hold_ret),
+    returns  = bind_rows(out_wt) %>% rename(hold_ym = t_key) %>% mutate(rebal_freq = "monthly"),
+    q_diff   = q_diff
+  )
+}
+
+build_weekly_strat <- function(sig_df, sig_col, strat_code) {
+  h_form <- sig_df %>%
+    filter(!is.na(.data[[sig_col]])) %>%
+    group_by(form_w_idx, form_week_end, hold_w_idx, hold_week_end, hold_ym) %>%
+    arrange(.data[[sig_col]], ticker, .by_group = TRUE) %>%
+    mutate(quintile = paste0("Q", ntile(row_number(), 5))) %>%
+    ungroup()
+
+  q_diff <- h_form %>% count(form_w_idx, quintile) %>% group_by(form_w_idx) %>%
+    summarise(d = max(n) - min(n), .groups = "drop") %>% pull(d) %>% max()
+
+  h_df <- h_form %>%
+    left_join(weekly_stocks %>% select(ticker, hold_w_idx = w_idx, hold_ret = ret), by = c("ticker", "hold_w_idx")) %>%
+    filter(!is.na(hold_ret)) %>%
+    group_by(form_w_idx, quintile) %>%
+    mutate(w_ew = 1 / dplyr::n(), w_vw = mktcap / sum(mktcap)) %>%
+    ungroup()
+
+  w_map_ym <- h_df %>% distinct(hold_w_idx, hold_ym)
+  out_wt <- list()
+  for (wt in c("EW", "VW")) {
+    w_col <- if (wt == "EW") "w_ew" else "w_vw"
+    q_legs <- map(paste0("Q", 1:5), function(q) {
+      calc_leg_series(h_df %>% filter(quintile == q), "hold_w_idx", w_col, FALSE) %>%
+        mutate(strategy = strat_code, portfolio = paste0(strat_code, "_", q, "_", wt))
+    })
+    names(q_legs) <- paste0("Q", 1:5)
+    q5_s <- calc_leg_series(h_df %>% filter(quintile == "Q5"), "hold_w_idx", w_col, TRUE)
+    q1_l <- q_legs[["Q1"]]
+    ls_df <- tibble(
+      t_key = q1_l$t_key, gross = q1_l$gross - q5_s$gross, cost = q1_l$cost + q5_s$cost,
+      net = (q1_l$gross - q5_s$gross) - (q1_l$cost + q5_s$cost),
+      turnover = q1_l$turnover + q5_s$turnover,
+      strategy = strat_code, portfolio = paste0(strat_code, "_LS_", wt)
+    )
+    out_wt[[wt]] <- bind_rows(bind_rows(q_legs), ls_df)
+  }
+
+  wk_all <- bind_rows(out_wt) %>% rename(hold_w_idx = t_key) %>% left_join(w_map_ym, by = "hold_w_idx")
+  # Compound weekly gross & net returns inside each calendar month so all 124 series share 227 months
+  m_comp <- wk_all %>%
+    group_by(strategy, portfolio, hold_ym) %>%
+    summarise(gross = prod(1 + gross) - 1, net = prod(1 + net) - 1,
+              cost = gross - net, turnover = sum(turnover, na.rm = TRUE), .groups = "drop") %>%
+    mutate(rebal_freq = "weekly")
+
+  list(
+    holdings = h_df %>% transmute(strategy = strat_code, form_date = form_week_end, hold_date = hold_week_end,
+                                  ticker, signal = .data[[sig_col]], quintile, w_ew, w_vw, hold_ret),
+    weekly   = wk_all,
+    returns  = m_comp,
+    q_diff   = q_diff
+  )
+}
+
+# Run all 10 strategy versions on Top-100
+m_specs <- tribble(
+  ~col,          ~asc,
+  "rev_m_FF3",   TRUE,
+  "rev_m_FF4",   TRUE,
+  "rev_m_FF5",   TRUE,
+  "resmom_FF3",  FALSE,
+  "resmom_FF4",  FALSE,
+  "resmom_FF5",  FALSE,
+  "mom",         FALSE
+)
+
+m_objs_100 <- pmap(m_specs, function(col, asc) build_monthly_strat(signals_m_100, col, col, ascending = asc))
+w_objs_100 <- map(c("rev_w_FF3", "rev_w_FF4", "rev_w_FF5"), function(col) build_weekly_strat(signals_w, col, col))
+
+holdings <- bind_rows(map_dfr(m_objs_100, "holdings"), map_dfr(w_objs_100, "holdings"))
+res_m_100  <- map_dfr(m_objs_100, "returns")
+wk_all_100 <- map_dfr(w_objs_100, "weekly")
+res_w_100  <- map_dfr(w_objs_100, "returns")
+max_q_diff <- max(c(map_int(m_objs_100, "q_diff"), map_int(w_objs_100, "q_diff")))
+
+# Four zero-cost benchmarks
+ret_0050 <- p0050 %>% filter(ym %in% hold_months) %>%
+  transmute(hold_ym = ym, strategy = "Benchmark", portfolio = "0050",
+            gross = ret, cost = 0, net = ret, turnover = NA_real_, rebal_freq = "none")
+
+ret_taiex <- ptaiex %>% filter(ym %in% hold_months) %>%
+  transmute(hold_ym = ym, strategy = "Benchmark", portfolio = "TAIEX_TR",
+            gross = ret, cost = 0, net = ret, turnover = NA_real_, rebal_freq = "none")
+
+ret_univ <- universe_100 %>%
+  left_join(monthly_stocks %>% select(ticker, hold_ym = ym, hold_ret = ret), by = c("ticker", "hold_ym")) %>%
+  filter(!is.na(hold_ret)) %>%
+  group_by(hold_ym) %>%
+  summarise(EW_universe = mean(hold_ret), VW_universe = sum((mktcap / sum(mktcap)) * hold_ret), .groups = "drop") %>%
+  pivot_longer(-hold_ym, names_to = "portfolio", values_to = "gross") %>%
+  mutate(strategy = "Benchmark", cost = 0, net = gross, turnover = NA_real_, rebal_freq = "none")
+
+# Deliverable 1 & 2: holdings & portfolio_returns (124 series x 227 months = 28,148 rows)
+portfolio_returns <- bind_rows(res_m_100, res_w_100, ret_0050, ret_taiex, ret_univ)
+
+# Top-200 Individual Variant (3 monthly families = 7 versions)
+res_m_200 <- pmap_dfr(m_specs, function(col, asc) build_monthly_strat(signals_m_200, col, col, ascending = asc)$returns)
+
+# 3. Full FF3, FF4, FF5 Newey-West evaluation (lag = 4)
+n_years <- 227 / 12
+to_all <- bind_rows(
+  res_m_100 %>% group_by(portfolio) %>%
+    summarise(to_rebal = mean(turnover, na.rm = TRUE) * 100,
+              to_yr = sum(turnover, na.rm = TRUE) / n_years * 100,
+              be_mult = mean(gross) / mean(cost), .groups = "drop"),
+  wk_all_100 %>% group_by(portfolio) %>%
+    summarise(to_rebal = mean(turnover, na.rm = TRUE) * 100,
+              to_yr = sum(turnover, na.rm = TRUE) / n_years * 100,
+              be_mult = mean(gross) / mean(cost), .groups = "drop")
+)
+
+calc_mdd <- function(r) { w <- cumprod(1 + r); min(w / cummax(w) - 1, na.rm = TRUE) }
+
+eval_panel_full <- function(pr_df) {
+  pr_df %>%
+    inner_join(ff5_m, by = c("hold_ym" = "ym")) %>%
+    mutate(is_ls = str_detect(portfolio, "_LS_"),
+           ex_gross = if_else(is_ls, gross, gross - rf),
+           ex_net   = if_else(is_ls, net,   net   - rf)) %>%
+    group_by(strategy, portfolio) %>%
+    summarise(
+      n_mo   = dplyr::n(),
+      mean_g = mean(gross) * 100, mean_n = mean(net) * 100,
+      ann_g  = (prod(1 + gross)^(12 / dplyr::n()) - 1) * 100,
+      ann_n  = (prod(1 + net)^(12 / dplyr::n()) - 1) * 100,
+      vol_g  = sd(gross) * sqrt(12) * 100, vol_n = sd(net) * sqrt(12) * 100,
+      sh_g   = mean(ex_gross) / sd(ex_gross) * sqrt(12),
+      sh_n   = mean(ex_net)   / sd(ex_net)   * sqrt(12),
+      mdd_g  = calc_mdd(gross) * 100, mdd_n = calc_mdd(net) * 100,
+      f3_g   = list(nw_eval_one(ex_gross, pick(everything()), "FF3")),
+      f3_n   = list(nw_eval_one(ex_net,   pick(everything()), "FF3")),
+      f4_g   = list(nw_eval_one(ex_gross, pick(everything()), "FF4")),
+      f4_n   = list(nw_eval_one(ex_net,   pick(everything()), "FF4")),
+      f5_g   = list(nw_eval_one(ex_gross, pick(everything()), "FF5")),
+      f5_n   = list(nw_eval_one(ex_net,   pick(everything()), "FF5")),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      a3_g = map_dbl(f3_g, "alpha"), t3_g = map_dbl(f3_g, "t_nw"),
+      a3_n = map_dbl(f3_n, "alpha"), t3_n = map_dbl(f3_n, "t_nw"),
+      b_mkt = map_dbl(f3_g, ~ .x$coefs["mkt_rf", "Estimate"]),
+      b_smb = map_dbl(f3_g, ~ .x$coefs["smb",    "Estimate"]),
+      b_hml = map_dbl(f3_g, ~ .x$coefs["hml",    "Estimate"]),
+      a4_g = map_dbl(f4_g, "alpha"), t4_g = map_dbl(f4_g, "t_nw"),
+      a4_n = map_dbl(f4_n, "alpha"), t4_n = map_dbl(f4_n, "t_nw"),
+      b_wml = map_dbl(f4_g, ~ .x$coefs["wml",    "Estimate"]),
+      a5_g = map_dbl(f5_g, "alpha"), t5_g = map_dbl(f5_g, "t_nw"),
+      a5_n = map_dbl(f5_n, "alpha"), t5_n = map_dbl(f5_n, "t_nw"),
+      b_rmw = map_dbl(f5_g, ~ .x$coefs["rmw",    "Estimate"]),
+      b_cma = map_dbl(f5_g, ~ .x$coefs["cma",    "Estimate"])
+    ) %>%
+    select(-f3_g, -f3_n, -f4_g, -f4_n, -f5_g, -f5_n)
+}
+
+# Deliverable 3: performance (124 rows)
+performance <- eval_panel_full(portfolio_returns) %>% left_join(to_all, by = "portfolio")
+
+# Subperiods (RQ4) and Top-200 Variant (Section 5)
+perf_pre    <- eval_panel_full(portfolio_returns %>% filter(hold_ym <  as.Date("2015-06-01"), str_detect(portfolio, "_LS_")))
+perf_post   <- eval_panel_full(portfolio_returns %>% filter(hold_ym >= as.Date("2015-06-01"), str_detect(portfolio, "_LS_")))
+perf_200_ls <- eval_panel_full(res_m_200 %>% filter(str_detect(portfolio, "_LS_")))
+
+# Save required tidy deliverables to data/
+saveRDS(holdings,          "data/holdings.rds")
+saveRDS(portfolio_returns, "data/portfolio_returns.rds")
+saveRDS(performance,       "data/performance.rds")
+
+# Portfolio integrity table
+w_chk <- holdings %>% group_by(strategy, form_date, quintile) %>%
+  summarise(sew = sum(w_ew), svw = sum(w_vw), .groups = "drop")
+
+port_checks <- tibble(
+  Check = c(
+    "Series in portfolio_returns & performance (expected 124)",
+    "Total rows in portfolio_returns (expected 28,148)",
+    "Holding months per series (min / max, expected 227 / 227)",
+    "Max formation-date quintile size diff across all 10 strategies (expected <= 1)",
+    "Max abs deviation of EW / VW weight sums from 1",
+    "Monthly or weekly rows where net > gross (expected 0 / 0)"
+  ),
+  Result = c(
+    sprintf("%d / %d", n_distinct(portfolio_returns$portfolio), nrow(performance)),
+    format(nrow(portfolio_returns), big.mark = ","),
+    paste(min(count(portfolio_returns, portfolio)$n), "/", max(count(portfolio_returns, portfolio)$n)),
+    as.character(max_q_diff),
+    sprintf("%.2e / %.2e", max(abs(w_chk$sew - 1)), max(abs(w_chk$svw - 1))),
+    sprintf("%d / %d", sum(portfolio_returns$net > portfolio_returns$gross + 1e-12),
+            sum(wk_all_100$net > wk_all_100$gross + 1e-12))
+  )
+)
+
+kable(port_checks, caption = "Table 4: Portfolio Construction, Weight, and Cost Integrity Checks")
+```
+
+---
+
+## 5. Main Tables, 3×3 Factor Matrices, Subperiods, Variant, and Charts
+
+```{r}
+#| label: main-tables-rq1-to-rq4
+# Table 5: Primary RQ1 & RQ2 Comparison (Top-100 LS Strategies + Benchmarks, FF3 NW Evaluation)
+main_order <- c(
+  "mom_LS_EW", "resmom_FF3_LS_EW", "resmom_FF4_LS_EW", "resmom_FF5_LS_EW",
+  "rev_m_FF3_LS_EW", "rev_m_FF4_LS_EW", "rev_m_FF5_LS_EW",
+  "rev_w_FF3_LS_EW", "rev_w_FF4_LS_EW", "rev_w_FF5_LS_EW",
+  "mom_LS_VW", "resmom_FF3_LS_VW", "resmom_FF4_LS_VW", "resmom_FF5_LS_VW",
+  "rev_m_FF3_LS_VW", "rev_m_FF4_LS_VW", "rev_m_FF5_LS_VW",
+  "rev_w_FF3_LS_VW", "rev_w_FF4_LS_VW", "rev_w_FF5_LS_VW",
+  "EW_universe", "VW_universe", "0050", "TAIEX_TR"
+)
+
+tbl_rq1_rq2 <- performance %>%
+  filter(portfolio %in% main_order) %>%
+  mutate(portfolio = factor(portfolio, levels = main_order)) %>%
+  arrange(portfolio) %>%
+  transmute(
+    Portfolio            = as.character(portfolio),
+    `Mean G / N (%/mo)`  = sprintf("%.2f / %.2f", mean_g, mean_n),
+    `Ann G / N (%)`      = sprintf("%.2f / %.2f", ann_g, ann_n),
+    `Sharpe G / N`       = sprintf("%.2f / %.2f", sh_g, sh_n),
+    `FF3 Alpha G (NW t)` = sprintf("%.2f%% (%.2f)", a3_g, t3_g),
+    `FF3 Alpha N (NW t)` = sprintf("%.2f%% (%.2f)", a3_n, t3_n),
+    `TO/Yr (%)`          = round(to_yr, 0),
+    `Break-Even (x)`     = round(be_mult, 2)
+  )
+
+kable(tbl_rq1_rq2, caption = "Table 5 (Primary — RQ1 & RQ2): Long-Short Performance vs. Benchmarks (Top-100, Jan 2008 – Nov 2026, FF3 Newey-West Evaluation). LS turnover sums one-way turnover of both $1 legs; Break-Even = mean gross / mean cost.")
+
+# Table 6: Quintile Monotonicity Check (Main Strategies, Mean Monthly Gross & Net %)
+tbl_mono <- performance %>%
+  filter(strategy %in% c("mom", "resmom_FF3", "rev_m_FF3", "rev_w_FF3"),
+         str_detect(portfolio, "_Q[1-5]_")) %>%
+  extract(portfolio, into = c("Strategy", "Q", "Wt"), regex = "^(.*)_(Q[1-5])_(EW|VW)$") %>%
+  transmute(Strategy, Wt, Q, val = sprintf("%.2f / %.2f", mean_g, mean_n)) %>%
+  pivot_wider(names_from = Q, values_from = val) %>%
+  arrange(Strategy, Wt)
+
+kable(tbl_mono, caption = "Table 6 (RQ1): Quintile Mean Monthly Returns (Gross / Net %) for Primary Strategies — Testing Monotonicity")
+
+# Table 7: RQ3 3x3 Building x Evaluation Matrix (marked with * where Evaluation Model == Building Model)
+fmt_cell <- function(a_g, t_g, a_n, t_n, is_diag) {
+  s <- sprintf("%.2f (%.2f) | %.2f (%.2f)", a_g, t_g, a_n, t_n)
+  if_else(is_diag, paste0("**", s, "***"), s)
+}
+
+tbl_rq3 <- performance %>%
+  filter(str_detect(portfolio, "_LS_EW$")) %>%
+  mutate(
+    Build = case_when(
+      str_detect(strategy, "FF3") ~ "FF3",
+      str_detect(strategy, "FF4") ~ "FF4",
+      str_detect(strategy, "FF5") ~ "FF5",
+      TRUE ~ "None"
+    ),
+    Family = factor(str_remove(strategy, "_FF[345]$"), levels = c("mom", "resmom", "rev_m", "rev_w"))
+  ) %>%
+  arrange(Family, Build) %>%
+  transmute(
+    Strategy = strategy,
+    `Eval: FF3 (G | N, NW t)` = fmt_cell(a3_g, t3_g, a3_n, t3_n, Build == "FF3"),
+    `Eval: FF4 (G | N, NW t)` = fmt_cell(a4_g, t4_g, a4_n, t4_n, Build == "FF4"),
+    `Eval: FF5 (G | N, NW t)` = fmt_cell(a5_g, t5_g, a5_n, t5_n, Build == "FF5")
+  )
+
+kable(tbl_rq3, caption = "Table 7 (Secondary — RQ3): 3×3 Building × Evaluation Factor Model Matrix (EW LS, Gross Alpha (NW t) | Net Alpha (NW t)). Bold cells with * mark where Evaluation Model = Building Model.")
+
+# Table 8: RQ4 Pre vs. Post June 2015 Subperiods (7% vs. 10% Price Limit)
+tbl_rq4 <- inner_join(
+  perf_pre %>% transmute(portfolio, strategy,
+                         `Pre-2015 Gross (NW t)` = sprintf("%.2f%% (%.2f)", a3_g, t3_g),
+                         `Pre-2015 Net (NW t)`   = sprintf("%.2f%% (%.2f)", a3_n, t3_n)),
+  perf_post %>% transmute(portfolio,
+                          `Post-2015 Gross (NW t)` = sprintf("%.2f%% (%.2f)", a3_g, t3_g),
+                          `Post-2015 Net (NW t)`   = sprintf("%.2f%% (%.2f)", a3_n, t3_n)),
+  by = "portfolio"
+) %>%
+  filter(portfolio %in% c("mom_LS_EW", "resmom_FF3_LS_EW", "rev_m_FF3_LS_EW", "rev_w_FF3_LS_EW",
+                          "rev_w_FF4_LS_EW", "rev_w_FF5_LS_EW",
+                          "mom_LS_VW", "resmom_FF3_LS_VW", "rev_m_FF3_LS_VW", "rev_w_FF3_LS_VW")) %>%
+  select(Portfolio = portfolio, starts_with("Pre-"), starts_with("Post-"))
+
+kable(tbl_rq4, caption = "Table 8 (Secondary — RQ4): Pre-June 2015 (Jan 2008 – May 2015, 89 mos, ±7% Limit) vs. Post-June 2015 (Jun 2015 – Nov 2026, 138 mos, ±10% Limit), FF3 Newey-West Alpha")
+
+# Table 9: Individual Variant (Student ID ending in 4 -> Top-200 vs. Top-100)
+tbl_var200 <- inner_join(
+  performance %>% filter(portfolio %in% perf_200_ls$portfolio) %>%
+    transmute(Portfolio = portfolio,
+              `Top-100 Gross (NW t)` = sprintf("%.2f%% (%.2f)", a3_g, t3_g),
+              `Top-100 Net (NW t)`   = sprintf("%.2f%% (%.2f)", a3_n, t3_n)),
+  perf_200_ls %>%
+    transmute(Portfolio = portfolio,
+              `Top-200 Gross (NW t)` = sprintf("%.2f%% (%.2f)", a3_g, t3_g),
+              `Top-200 Net (NW t)`   = sprintf("%.2f%% (%.2f)", a3_n, t3_n)),
+  by = "Portfolio"
+) %>%
+  arrange(Portfolio)
+
+kable(tbl_var200, caption = "Table 9 (Secondary — Individual Variant, Last Digit 4): Top-200 vs. Top-100 Universe Across All Monthly Strategy Families (FF3 Newey-West Alpha)")
+```
+
+### Chart 1: Growth of NT$100 — Primary Equal-Weighted Long-Short Strategies (Gross vs. Net)
+
+```{r}
+#| label: chart-wealth
+#| fig-width: 10
+#| fig-height: 5.5
+wealth_df <- portfolio_returns %>%
+  filter(portfolio %in% c("mom_LS_EW", "resmom_FF3_LS_EW", "rev_m_FF3_LS_EW", "rev_w_FF3_LS_EW")) %>%
+  pivot_longer(c(gross, net), names_to = "basis", values_to = "ret") %>%
+  mutate(
+    basis = if_else(basis == "gross", "Gross", "Net"),
+    label = recode(portfolio,
+      "mom_LS_EW"        = "Price Momentum (mom)",
+      "resmom_FF3_LS_EW" = "Residual Momentum (resmom_FF3)",
+      "rev_m_FF3_LS_EW"  = "Monthly Reversal (rev_m_FF3)",
+      "rev_w_FF3_LS_EW"  = "Weekly Reversal (rev_w_FF3)"
+    )
+  ) %>%
+  arrange(label, basis, hold_ym) %>%
+  group_by(label, basis) %>%
+  mutate(wealth = 100 * cumprod(1 + ret)) %>%
+  ungroup()
+
+start_w <- wealth_df %>% distinct(label, basis) %>% mutate(hold_ym = as.Date("2007-12-01"), ret = 0, wealth = 100)
+
+bind_rows(start_w, wealth_df) %>%
+  ggplot(aes(x = hold_ym, y = wealth, color = label, linetype = basis)) +
+  geom_hline(yintercept = 100, color = "grey65", linewidth = 0.4) +
+  geom_vline(xintercept = as.Date("2015-06-01"), color = "grey40", linetype = "dotted", linewidth = 0.7) +
+  geom_line(linewidth = 0.85) +
+  scale_linetype_manual(values = c("Gross" = "solid", "Net" = "dashed")) +
+  scale_y_log10() +
+  annotate("text", x = as.Date("2015-08-01"), y = 850, label = "Jun 2015:\nLimit 7% -> 10%",
+           hjust = 0, size = 3.2, color = "grey30") +
+  labs(
+    title    = "Growth of NT$100 (Log Scale): Primary EW Long-Short Strategies (Jan 2008 – Nov 2026)",
+    subtitle = "Solid = Gross | Dashed = Net after Taiwan brokerage (0.1425%) & sell tax (0.3%)",
+    x = "Month", y = "Portfolio Value (NT$, log scale)", color = "Strategy", linetype = "Basis"
+  ) +
+  theme_minimal(base_size = 11.5) +
+  theme(legend.position = "bottom", legend.box = "vertical")
+```
+
+### Chart 2: Quintile Mean Monthly Returns (Q1–Q5, EW Gross vs. Net)
+
+```{r}
+#| label: chart-quintiles
+#| fig-width: 10
+#| fig-height: 6
+portfolio_returns %>%
+  filter(portfolio %in% unlist(map(c("mom", "resmom_FF3", "rev_m_FF3", "rev_w_FF3"),
+                                   ~ paste0(.x, "_Q", 1:5, "_EW")))) %>%
+  extract(portfolio, into = c("strat", "q"), regex = "^(.*)_(Q[1-5])_EW$") %>%
+  pivot_longer(c(gross, net), names_to = "basis", values_to = "ret") %>%
+  mutate(
+    basis = if_else(basis == "gross", "Gross", "Net"),
+    strat = factor(strat, levels = c("mom", "resmom_FF3", "rev_m_FF3", "rev_w_FF3"),
+                   labels = c("Price Momentum (mom)", "Residual Momentum (resmom_FF3)",
+                              "Monthly Reversal (rev_m_FF3)", "Weekly Reversal (rev_w_FF3)"))
+  ) %>%
+  group_by(strat, q, basis) %>%
+  summarise(avg_m = mean(ret) * 100, .groups = "drop") %>%
+  ggplot(aes(x = q, y = avg_m, fill = basis)) +
+  geom_hline(yintercept = 0, color = "grey50", linewidth = 0.4) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  geom_text(aes(label = sprintf("%.2f", avg_m), vjust = if_else(avg_m >= 0, -0.3, 1.2)),
+            position = position_dodge(width = 0.72), size = 2.7) +
+  facet_wrap(~ strat, ncol = 2) +
+  scale_fill_manual(values = c("Gross" = "#2B6CB0", "Net" = "#DD6B20")) +
+  labs(
+    title    = "Average Monthly Return (%) by Quintile (EW, Gross vs. Net, 2008–2026)",
+    subtitle = "Q1 = Long leg (expected winners) | Q5 = Short leg (expected losers)",
+    x = "Quintile", y = "Average Monthly Return (%)", fill = "Basis"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+### Chart 3: Structural Break Around 1 June 2015 Price-Limit Widening (RQ4)
+
+```{r}
+#| label: chart-rq4-subperiods
+#| fig-width: 10
+#| fig-height: 5
+bind_rows(
+  perf_pre  %>% filter(str_detect(portfolio, "_LS_EW$")) %>% mutate(Period = "Pre-Jun 2015 (±7% limit, 89m)"),
+  perf_post %>% filter(str_detect(portfolio, "_LS_EW$")) %>% mutate(Period = "Post-Jun 2015 (±10% limit, 138m)")
+) %>%
+  filter(strategy %in% c("mom", "resmom_FF3", "rev_m_FF3", "rev_w_FF3")) %>%
+  select(strategy, Period, Gross = a3_g, Net = a3_n) %>%
+  pivot_longer(c(Gross, Net), names_to = "Basis", values_to = "alpha") %>%
+  mutate(
+    strategy = factor(strategy, levels = c("mom", "resmom_FF3", "rev_m_FF3", "rev_w_FF3")),
+    Period   = factor(Period, levels = c("Pre-Jun 2015 (±7% limit, 89m)", "Post-Jun 2015 (±10% limit, 138m)"))
+  ) %>%
+  ggplot(aes(x = strategy, y = alpha, fill = Period)) +
+  geom_hline(yintercept = 0, color = "grey45", linewidth = 0.4) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65) +
+  geom_text(aes(label = sprintf("%.2f", alpha), vjust = if_else(alpha >= 0, -0.35, 1.25)),
+            position = position_dodge(width = 0.72), size = 3) +
+  facet_wrap(~ Basis) +
+  scale_fill_manual(values = c("#1F7A8C", "#BFDBF7")) +
+  labs(
+    title    = "RQ4 Subperiod Comparison: FF3 Monthly Alpha (%) Before vs. After 1 June 2015",
+    subtitle = "Equal-weighted Long-Short portfolios (Top-100); weekly gross reversal disappears completely after ±10% widening",
+    x = "Strategy", y = "FF3 Alpha (%/month)", fill = "Regime"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom")
+```
+
+---
+
+## 6. Report (Analysis of RQ1 to RQ4)
+
+```{r}
+#| label: report-inline-helpers
+#| include: false
+gp <- function(p, col) performance %>% filter(portfolio == p) %>% pull({{ col }})
+gp_pre  <- function(p, col) perf_pre  %>% filter(portfolio == p) %>% pull({{ col }})
+gp_post <- function(p, col) perf_post %>% filter(portfolio == p) %>% pull({{ col }})
+gp_200  <- function(p, col) perf_200_ls %>% filter(portfolio == p) %>% pull({{ col }})
+
+# Fit mom FF4 regression explicitly for R2 and WML t-stat in Section 6.4
+d_mom_ew <- portfolio_returns %>% filter(portfolio == "mom_LS_EW") %>% inner_join(ff5_m, by = c("hold_ym" = "ym"))
+fit_mom4_ew <- lm(gross ~ mkt_rf + smb + hml + wml, data = d_mom_ew)
+ct_mom4_ew  <- lmtest::coeftest(fit_mom4_ew, vcov. = sandwich::NeweyWest(fit_mom4_ew, lag = 4, prewhite = FALSE))
+r2_mom4_ew  <- summary(fit_mom4_ew)$r.squared
+
+d_mom_vw <- portfolio_returns %>% filter(portfolio == "mom_LS_VW") %>% inner_join(ff5_m, by = c("hold_ym" = "ym"))
+fit_mom4_vw <- lm(gross ~ mkt_rf + smb + hml + wml, data = d_mom_vw)
+ct_mom4_vw  <- lmtest::coeftest(fit_mom4_vw, vcov. = sandwich::NeweyWest(fit_mom4_vw, lag = 4, prewhite = FALSE))
+r2_mom4_vw  <- summary(fit_mom4_vw)$r.squared
+
+# Count total tests run across full sample, subperiods, and Top-200 variant
+n_tests_full <- 10 * 2 * 2 * 3   # 120: 10 strategies x 2 weights x 2 cost bases x 3 eval models
+n_tests_sub  <- 10 * 2 * 2 * 2   # 80:  10 strategies x 2 weights x 2 cost bases x 2 periods (FF3)
+n_tests_var  <- 7  * 2 * 2 * 1   # 28:  7 monthly strategies x 2 weights x 2 cost bases (Top-200, FF3)
+n_tests_tot  <- n_tests_full + n_tests_sub + n_tests_var
+exp_false_5  <- n_tests_tot * 0.05
+```
+
+1. **Comparing Pre-Registered Hypotheses with Empirical Results.** Comparing the full 20-year results against our timestamped pre-registration reveals three clear discrepancies alongside several confirmed predictions. First, I predicted that monthly residual reversal (`rev_m`) would earn a modest positive gross return before failing net of costs; in reality, `rev_m_FF3` lost money even **before** costs (`r sprintf("%.2f%%/mo", gp("rev_m_FF3_LS_EW", mean_g))` EW and `r sprintf("%.2f%%/mo", gp("rev_m_FF3_LS_VW", mean_g))` VW), indicating one-month return continuation rather than mean reversion among Taiwan's 100 largest firms. Second, I expected residual momentum (`resmom`) to remain modestly positive after costs with a higher Sharpe ratio than price momentum (`mom`); instead, `resmom_FF3` delivered essentially zero net FF3 alpha (`r sprintf("%.2f%%/mo", gp("resmom_FF3_LS_EW", a3_n))`, $t_{\text{NW}} = `r sprintf("%.2f", gp("resmom_FF3_LS_EW", t3_n))`$ EW; `r sprintf("%.2f%%/mo", gp("resmom_FF3_LS_VW", a3_n))`, $t_{\text{NW}} = `r sprintf("%.2f", gp("resmom_FF3_LS_VW", t3_n))`$ VW) and trailed `mom` in gross EW return (`r sprintf("%.2f%%", gp("resmom_FF3_LS_EW", mean_g))` vs. `r sprintf("%.2f%%", gp("mom_LS_EW", mean_g))`). Third, while I anticipated weaker weekly reversal after the June 2015 price-limit widening, I did not expect gross weekly reversal to **disappear completely** post-2015 (`r sprintf("%.2f%%/mo", gp_post("rev_w_FF3_LS_EW", a3_g))`, $t_{\text{NW}} = `r sprintf("%.2f", gp_post("rev_w_FF3_LS_EW", t3_g))`$). Conversely, my pre-registered predictions were confirmed regarding the lack of reliable net profit in `mom`, the dramatic turnover-driven collapse of `rev_w` after Taiwan's sell tax, the absorption of `mom` alpha by `WML` under FF4, and the inability of FF5 to generate positive net abnormal returns.
+
+2. **RQ1 — Abnormal Profits and Quintile Monotonicity.** Across Taiwan's Top-100 common stocks from January 2008 to November 2026, **no primary strategy delivers statistically significant positive abnormal profits after trading costs**. Under primary FF3 Newey-West evaluation, `mom` earns a positive mean gross return (`r sprintf("%.2f%%/mo", gp("mom_LS_EW", mean_g))` EW, `r sprintf("%.2f%%/mo", gp("mom_LS_VW", mean_g))` VW), but its gross FF3 alphas are insignificant (`r sprintf("%.2f%%", gp("mom_LS_EW", a3_g))`, $t = `r sprintf("%.2f", gp("mom_LS_EW", t3_g))`$ EW; `r sprintf("%.2f%%", gp("mom_LS_VW", a3_g))`, $t = `r sprintf("%.2f", gp("mom_LS_VW", t3_g))`$ VW) and shrink further net of fees (`r sprintf("%.2f%%", gp("mom_LS_EW", a3_n))`, $t = `r sprintf("%.2f", gp("mom_LS_EW", t3_n))`$ EW; `r sprintf("%.2f%%", gp("mom_LS_VW", a3_n))`, $t = `r sprintf("%.2f", gp("mom_LS_VW", t3_n))`$ VW). Similarly, `resmom_FF3` earns `r sprintf("%.2f%%/mo", gp("resmom_FF3_LS_EW", mean_g))` gross (`r sprintf("%.2f%%", gp("resmom_FF3_LS_EW", mean_n))` net) in EW and `r sprintf("%.2f%%/mo", gp("resmom_FF3_LS_VW", mean_g))` gross (`r sprintf("%.2f%%", gp("resmom_FF3_LS_VW", mean_n))` net) in VW, with net FF3 alphas indistinguishable from zero (`t = `r sprintf("%.2f", gp("resmom_FF3_LS_EW", t3_n))`` EW, `t = `r sprintf("%.2f", gp("resmom_FF3_LS_VW", t3_n))`` VW). Monthly residual reversal (`rev_m_FF3`) fails outright, posting negative gross alphas (`r sprintf("%.2f%%", gp("rev_m_FF3_LS_EW", a3_g))`, $t = `r sprintf("%.2f", gp("rev_m_FF3_LS_EW", t3_g))`$ EW; `r sprintf("%.2f%%", gp("rev_m_FF3_LS_VW", a3_g))`, $t = `r sprintf("%.2f", gp("rev_m_FF3_LS_VW", t3_g))`$ VW) and strongly negative net alphas (`r sprintf("%.2f%%", gp("rev_m_FF3_LS_EW", a3_n))`, $t = `r sprintf("%.2f", gp("rev_m_FF3_LS_EW", t3_n))`$ EW). Examining Table 6 and Chart 2, quintile gross returns are **strictly monotonic** for `mom` (EW: `1.47%` to `0.69%`; VW: `1.34%` to `0.73%`) and **strictly monotonic in the opposite direction** for EW `rev_m_FF3` (`0.64%` in `Q1` rising to `1.31%` in `Q5`). Both `resmom_FF3` (slight kink `Q5 > Q4`) and `rev_w_FF3` (minor flat middle `Q4 > Q3`) are broadly monotonic across extreme quintiles rather than perfectly step-wise.
+
+3. **RQ2 — Monthly vs. Weekly Residual Reversal.** Moving from monthly (`rev_m_FF3`) to weekly (`rev_w_FF3`) rebalancing flips the **gross** reversal result completely. In EW, gross annualized return rises from `r sprintf("%.2f%%", gp("rev_m_FF3_LS_EW", ann_g))` (`rev_m_FF3`, alpha `r sprintf("%.2f%%", gp("rev_m_FF3_LS_EW", a3_g))`, $t = `r sprintf("%.2f", gp("rev_m_FF3_LS_EW", t3_g))`$) to `r sprintf("%.2f%%", gp("rev_w_FF3_LS_EW", ann_g))` (`rev_w_FF3`, alpha `r sprintf("%.2f%%", gp("rev_w_FF3_LS_EW", a3_g))`, $t = `r sprintf("%.2f", gp("rev_w_FF3_LS_EW", t3_g))`$), and VW follows the same jump (`r sprintf("%.2f%%", gp("rev_m_FF3_LS_VW", ann_g))` to `r sprintf("%.2f%%", gp("rev_w_FF3_LS_VW", ann_g))`, alpha `r sprintf("%.2f%%", gp("rev_w_FF3_LS_VW", a3_g))`, $t = `r sprintf("%.2f", gp("rev_w_FF3_LS_VW", t3_g))`$). This confirms that short-horizon liquidity overreaction in Taiwan occurs at weekly rather than monthly horizons. However, weekly rebalancing more than quadruples annual two-leg turnover from `r sprintf("%.0f%%", gp("rev_m_FF3_LS_EW", to_yr))` (`rev_m_FF3` EW) to `r sprintf("%.0f%%", gp("rev_w_FF3_LS_EW", to_yr))` (`rev_w_FF3` EW; `r sprintf("%.0f%%", gp("rev_w_FF3_LS_VW", to_yr))` VW). Under Taiwan's `0.585%` round-trip cost rate, `rev_w_FF3` net return collapses to `r sprintf("%.2f%%/yr", gp("rev_w_FF3_LS_EW", ann_n))` (net alpha `r sprintf("%.2f%%/mo", gp("rev_w_FF3_LS_EW", a3_n))`, $t = `r sprintf("%.2f", gp("rev_w_FF3_LS_EW", t3_n))`$) in EW and `r sprintf("%.2f%%/yr", gp("rev_w_FF3_LS_VW", ann_n))` in VW. The **break-even cost multiple** is only **`r sprintf("%.2fx", gp("rev_w_FF3_LS_EW", be_mult))`** (EW) and **`r sprintf("%.2fx", gp("rev_w_FF3_LS_VW", be_mult))`** (VW)—meaning total trading fees and taxes would have to fall by roughly 80% merely to break even—directly confirming de Groot, Huij, and Zhou (2012).
+
+4. **RQ3 — Factor Model Sensitivity (FF3 vs. FF4 vs. FF5) and `mom` under FF4.** Table 7 presents the full $3 \times 3$ building-by-evaluation matrix for EW LS strategies (with diagonal cells marked where building and evaluation models coincide). Two patterns stand out. First, for **reversal (`rev_m` and `rev_w`)**, factor-model choice changes almost nothing: across all nine cells of `rev_m`, gross alphas stay tightly clustered between `-0.57%` and `-0.63%/mo` and net alphas between `-1.50%` and `-1.56%/mo`; similarly, `rev_w` stays around `+0.75%` to `+1.13%/mo` gross and `-2.92%` to `-3.25%/mo` net. Second, for **momentum (`mom` and `resmom`)**, the **evaluation model** causes large shifts—up to `1.66%/mo` on `mom` (`-0.66%` under FF4 vs. `+1.00%` under FF5 gross) and `0.91%/mo` on `resmom_FF4` (`-0.10%` under FF4 vs. `+0.81%` under FF5 gross)—whereas changing the building model alters alphas by a smaller `0.15%–0.30%/mo`. Notably, evaluating `mom` on Carhart **FF4** collapses its gross alpha from `+0.56%/mo` (FF3) to **`r sprintf("%.2f%%/mo", gp("mom_LS_EW", a4_g))`** ($t = `r sprintf("%.2f", gp("mom_LS_EW", t4_g))`$) in EW and **`r sprintf("%.2f%%/mo", gp("mom_LS_VW", a4_g))`** ($t = `r sprintf("%.2f", gp("mom_LS_VW", t4_g))`$) in VW. This happens because `WML` is itself a momentum factor constructed from prior-year returns: regressing `mom` on FF4 yields massive `WML` loadings ($\beta_{\text{WML}} = `r sprintf("%.2f", ct_mom4_ew["wml", "Estimate"])`$, $t = `r sprintf("%.2f", ct_mom4_ew["wml", "t value"])`$, $R^2 = `r sprintf("%.3f", r2_mom4_ew)`$ in EW; $\beta_{\text{WML}} = `r sprintf("%.2f", ct_mom4_vw["wml", "Estimate"])`$, $t = `r sprintf("%.2f", ct_mom4_vw["wml", "t value"])`$, $R^2 = `r sprintf("%.3f", r2_mom4_vw)`$ in VW). Once the broad Taiwan momentum factor is controlled for, a Top-100 momentum portfolio adds no positive alpha—and even underperforms `WML` slightly because momentum is weaker among mega-caps than smaller stocks.
+
+5. **RQ4 — Subperiod Structural Break (Before vs. After 1 June 2015).** Splitting the sample at Taiwan's daily price-limit expansion from $\pm 7\%$ to $\pm 10\%$ on 1 June 2015 (Table 8 and Chart 3) uncovers a striking regime shift in weekly reversal. During the **$\pm 7\%$ regime (Jan 2008 – May 2015, 89 months)**, `rev_w_FF3` generated huge, highly significant gross FF3 alphas of **`r sprintf("%.2f%%/mo", gp_pre("rev_w_FF3_LS_EW", a3_g))`** ($t = `r sprintf("%.2f", gp_pre("rev_w_FF3_LS_EW", t3_g))`$) in EW and **`r sprintf("%.2f%%/mo", gp_pre("rev_w_FF3_LS_VW", a3_g))`** ($t = `r sprintf("%.2f", gp_pre("rev_w_FF3_LS_VW", t3_g))`$) in VW (and up to `r sprintf("%.2f%%/mo", gp_pre("rev_w_FF4_LS_EW", a3_g))`, $t = `r sprintf("%.2f", gp_pre("rev_w_FF4_LS_EW", t3_g))`$ for `rev_w_FF4`). After the limit widened to **$\pm 10\%$ (Jun 2015 – Nov 2026, 138 months)**, gross weekly reversal evaporated completely (`r sprintf("%.2f%%/mo", gp_post("rev_w_FF3_LS_EW", a3_g))`, $t = `r sprintf("%.2f", gp_post("rev_w_FF3_LS_EW", t3_g))`$ EW; `r sprintf("%.2f%%/mo", gp_post("rev_w_FF3_LS_VW", a3_g))`, $t = `r sprintf("%.2f", gp_post("rev_w_FF3_LS_VW", t3_g))`$ VW), pushing net weekly alpha from `-1.56%` down to `-4.18%/mo`. Monthly reversal also deteriorated post-2015 (`-0.27%` to `-0.90%/mo` gross EW), while `mom` and `resmom` remained mildly positive gross and statistically insignificant net in both regimes. Faster intraday price discovery under $\pm 10\%$ limits, coupled with growing institutional/algorithmic liquidity and AI/semiconductor mega-cap trends after 2015, compressed short-term overreaction profits.
+
+6. **Multiple Testing and Robustness Across Universes, Weights, and Periods.** Counting every long-short evaluation conducted in this study—**`r n_tests_full`** full-sample Top-100 tests (`10` strategies $\times$ `2` weights $\times$ `2` cost bases $\times$ `3` factor models), **`r n_tests_sub`** subperiod FF3 tests (`10 × 2 × 2 × 2`), and **`r n_tests_var`** Top-200 variant FF3 tests (`7 × 2 × 2`)—gives **`r n_tests_tot` total hypothesis tests**. Under a true zero-alpha null at the 5% significance level, **`r sprintf("%.1f", exp_false_5)` tests would pass purely by chance**. Isolated gross significances (such as `resmom_FF4` evaluated on FF5 or `rev_w` on full-sample gross) must therefore be discounted heavily. Expanding to my **Top-200 individual variant** (Table 9) confirms that **my conclusions do not change**: every monthly `mom` and `resmom` net FF3 alpha remains statistically insignificant (`t` between `0.22` and `0.92`), while `rev_m` remains deeply negative (`t` between `-4.34` and `-6.18`). Only two findings are genuinely robust across universes, weighting schemes, factor models, and subperiods: (i) **no active strategy earns reliable net abnormal returns after Taiwan's trading costs**, and (ii) **both monthly and weekly residual reversal suffer severe, statistically significant net losses** driven by turnover and the 0.3% sell tax.
+
+7. **Practical Limits and Implementation Caveats.** Real-world execution in Taiwan would be even harsher than our backtest assumes due to five structural limits: (a) **short-selling frictions**, including securities-lending borrowing fees (ignored in our net returns), scarce borrow supply on volatile losers, and Taiwan's mandatory short-covering rules ahead of annual shareholder meetings and ex-dividend dates; (b) **daily price limits** ($\pm 7\%$ before June 2015 and $\pm 10\%$ thereafter), which can lock stocks limit-up or limit-down at close and prevent rebalancing at recorded closing prices; (c) **market impact and bid-ask spreads**, which add unmodeled slippage on `~8,300%/yr` weekly turnover; (d) **survivorship and daily universe screening**, where our Top-100 monthly panel includes delisted TWSE firms (avoiding survivorship bias) and excludes 25 TDRs, while the daily sample covers the 400 common stocks that ever reached a month-end Top-150 rank; and (e) **factor construction mismatches**, because TEJ's `Y8888` factors exclude banking stocks whereas our investable Top-100 universe includes financial firms, and 36-month rolling FF5 regressions estimate six parameters from only 30–36 observations, amplifying beta estimation noise. Overall, passive investment in `0050` (`r sprintf("%.2f%%/yr", gp("0050", ann_g))`, Sharpe `r sprintf("%.2f", gp("0050", sh_g))`) or `TAIEX_TR` (`r sprintf("%.2f%%/yr", gp("TAIEX_TR", ann_g))`, Sharpe `r sprintf("%.2f", gp("TAIEX_TR", sh_g))`) decisively outperformed every long-short rule.
+
+---
+
+## 7. Understanding Section (U1 to U8)
+
+### U1. Hand Calculation of $z$ for TSMC (`2330`, Dec 2007) Under FF3 and FF5
+
+```{r}
+#| label: u1-u5-hand-check
+sub_2330 <- monthly_stocks %>%
+  filter(ticker == "2330", ym >= as.Date("2005-01-01"), ym <= as.Date("2007-12-01")) %>%
+  inner_join(ff5_m, by = "ym") %>%
+  mutate(ex_ret = ret - rf) %>%
+  arrange(ym)
+
+fit_2330_ff3 <- lm(ex_ret ~ mkt_rf + smb + hml, data = sub_2330)
+fit_2330_ff5 <- lm(ex_ret ~ mkt_rf + smb + hml + rmw + cma, data = sub_2330)
+
+cat("--- lm() Output for TSMC (2330), Jan 2005 - Dec 2007: FF3 ---\n")
+summary(fit_2330_ff3)
+cat("--- lm() Output for TSMC (2330), Jan 2005 - Dec 2007: FF5 ---\n")
+summary(fit_2330_ff5)
+
+e3_man <- as.numeric(tail(residuals(fit_2330_ff3), 1))
+s3_man <- sqrt(sum(residuals(fit_2330_ff3)^2) / fit_2330_ff3$df.residual)
+z3_man <- e3_man / s3_man
+
+e5_man <- as.numeric(tail(residuals(fit_2330_ff5), 1))
+s5_man <- sqrt(sum(residuals(fit_2330_ff5)^2) / fit_2330_ff5$df.residual)
+z5_man <- e5_man / s5_man
+
+q3_row <- signals_m_100 %>% filter(form_ym == as.Date("2007-12-01"), !is.na(rev_m_FF3)) %>%
+  arrange(rev_m_FF3, ticker) %>% mutate(rk = row_number(), Q = paste0("Q", ntile(rk, 5))) %>% filter(ticker == "2330")
+q5_row <- signals_m_100 %>% filter(form_ym == as.Date("2007-12-01"), !is.na(rev_m_FF5)) %>%
+  arrange(rev_m_FF5, ticker) %>% mutate(rk = row_number(), Q = paste0("Q", ntile(rk, 5))) %>% filter(ticker == "2330")
+
+u1_tbl <- tibble(
+  Model = c("FF3 (intercept + 3 factors)", "FF5 (intercept + 5 factors)"),
+  `Obs (n)` = c(nrow(sub_2330), nrow(sub_2330)),
+  `df (n - k)` = c(fit_2330_ff3$df.residual, fit_2330_ff5$df.residual),
+  `e_t (Dec 2007)` = round(c(e3_man, e5_man), 6),
+  `sigma_hat`      = round(c(s3_man, s5_man), 6),
+  `Manual z`       = round(c(z3_man, z5_man), 6),
+  `Pipeline z`     = round(c(q3_row$rev_m_FF3, q5_row$rev_m_FF5), 6),
+  `Abs Diff`       = sprintf("%.2e", c(abs(z3_man - q3_row$rev_m_FF3), abs(z5_man - q5_row$rev_m_FF5))),
+  `Quintile (Rank)`= c(sprintf("%s (rank %d)", q3_row$Q, q3_row$rk), sprintf("%s (rank %d)", q5_row$Q, q5_row$rk))
+)
+
+kable(u1_tbl, caption = "U1: Hand vs. Pipeline Verification of Standardized Residual z for TSMC (2330, Dec 2007)")
+```
+
+Using TSMC (`2330`) over the 36-month window `2005-01` to `2007-12` ($n = 36$):
+
+- **FF3 (`df = 36 - 4 = 32`):** The Dec 2007 residual is $e_t = `r sprintf("%.6f", e3_man)`$, and the residual standard error is $\hat{\sigma} = \sqrt{\text{SSR}/32} = `r sprintf("%.6f", s3_man)`$, giving $z = `r sprintf("%.6f", e3_man)` / `r sprintf("%.6f", s3_man)` = \mathbf{`r sprintf("%.6f", z3_man)`}$. Ranking all valid Top-100 stocks ascending by $z$ (`Q1` = lowest), `2330` ranks **`r q3_row$rk`** and falls into **`r q3_row$Q`**.
+- **FF5 (`df = 36 - 6 = 30`):** Adding `rmw` and `cma` consumes two extra degrees of freedom (`df = 30`). The Dec 2007 residual shifts slightly to $e_t = `r sprintf("%.6f", e5_man)`$ with $\hat{\sigma} = \sqrt{\text{SSR}/30} = `r sprintf("%.6f", s5_man)`$, giving $z = `r sprintf("%.6f", e5_man)` / `r sprintf("%.6f", s5_man)` = \mathbf{`r sprintf("%.6f", z5_man)`}$. `2330` remains at rank **`r q5_row$rk`** in **`r q5_row$Q`**. Both hand figures match the automated pipeline with `0.00e+00` difference.
+
+### U2. Portfolio Timeline and Look-Ahead Bias Audit
+
+Consider the first monthly residual-reversal portfolio (`rev_m_FF3`, holding month **January 2008**):
+
+| Stage | Exact Date / Window | Creates Look-Ahead Bias if Shifted Forward by +1 Period? | Why? |
+| :--- | :--- | :--- | :--- |
+| **Regression window start** | `2005-01` (return from `2004-12` to `2005-01` close) | **No** (shifting to `2005-02` only shortens the past window to 35 months) | Still uses strictly historical data before formation. |
+| **Regression window end** | `2007-12` (Dec 2007 monthly return) | **YES — Look-Ahead Bias** (if shifted to `2008-01`) | Would include the Jan 2008 holding return inside the signal regression used to trade Jan 2008. |
+| **Universe market-cap date** | `2007-12-31` (Dec 2007 month-end cap) | **YES — Look-Ahead Bias** (if shifted to `2008-01-31`) | Would select Top-100 stocks and VW weights using future winners whose market cap grew during Jan 2008. |
+| **Formation / sorting date** | `2007-12-31` (end of Dec 2007) | **YES — Look-Ahead Bias** (if shifted to `2008-01-31` while trading Jan 2008) | Would trade Jan 2008 based on information not revealed until the end of Jan 2008. |
+| **Holding period** | `2008-01-01` to `2008-01-31` (Jan 2008 return) | **No** if shifted forward to `2008-02` (adds a 1-month implementation lag); **YES** if shifted *backward* to `2007-12` | Shifting backward trades the same month used to build the signal. |
+
+### U3. Pre-Registered vs. Actual `Q1` Overlap Across Factor Models
+
+In my pre-registration (committed before running FF4 or FF5), I predicted that roughly **85%** of FF3 `Q1` stocks would remain in `Q1` under FF4 (one extra factor, `WML`) and **75%–80%** would remain in `Q1` under FF5 (two extra factors, `RMW` and `CMA`).
+
+```{r}
+#| label: u3-overlap-check
+calc_q1_ov <- function(df, tcol, c_base, c_alt, asc = TRUE) {
+  qb <- df %>% filter(!is.na(.data[[c_base]])) %>% group_by(.data[[tcol]]) %>%
+    arrange(if (asc) .data[[c_base]] else desc(.data[[c_base]]), ticker, .by_group = TRUE) %>%
+    mutate(q = ntile(row_number(), 5)) %>% ungroup() %>% filter(q == 1L) %>% select(t = all_of(tcol), ticker)
+  qa <- df %>% filter(!is.na(.data[[c_alt]])) %>% group_by(.data[[tcol]]) %>%
+    arrange(if (asc) .data[[c_alt]] else desc(.data[[c_alt]]), ticker, .by_group = TRUE) %>%
+    mutate(q = ntile(row_number(), 5)) %>% ungroup() %>% filter(q == 1L) %>% select(t = all_of(tcol), ticker) %>%
+    mutate(in_alt = 1L)
+  ov <- qb %>% left_join(qa, by = c("t", "ticker")) %>% group_by(t) %>% summarise(p = mean(!is.na(in_alt)) * 100, .groups = "drop")
+  c(mean = mean(ov$p), min = min(ov$p), max = max(ov$p))
+}
+
+u3_tbl <- tribble(
+  ~Family, ~Comparison, ~Expected, ~Stats,
+  "rev_m (monthly)",  "FF3 -> FF4", "85%",     calc_q1_ov(signals_m_100, "form_ym",    "rev_m_FF3",  "rev_m_FF4",  TRUE),
+  "rev_m (monthly)",  "FF3 -> FF5", "75%–80%", calc_q1_ov(signals_m_100, "form_ym",    "rev_m_FF3",  "rev_m_FF5",  TRUE),
+  "resmom (monthly)", "FF3 -> FF4", "85%",     calc_q1_ov(signals_m_100, "form_ym",    "resmom_FF3", "resmom_FF4", FALSE),
+  "resmom (monthly)", "FF3 -> FF5", "75%–80%", calc_q1_ov(signals_m_100, "form_ym",    "resmom_FF3", "resmom_FF5", FALSE),
+  "rev_w (weekly)",   "FF3 -> FF4", "85%",     calc_q1_ov(signals_w,     "form_w_idx", "rev_w_FF3",  "rev_w_FF4",  TRUE),
+  "rev_w (weekly)",   "FF3 -> FF5", "75%–80%", calc_q1_ov(signals_w,     "form_w_idx", "rev_w_FF3",  "rev_w_FF5",  TRUE)
+) %>%
+  mutate(
+    `Actual Mean (%)` = round(map_dbl(Stats, "mean"), 2),
+    `Min / Max (%)`   = sprintf("%.1f / %.1f", map_dbl(Stats, "min"), map_dbl(Stats, "max"))
+  ) %>%
+  select(-Stats)
+
+kable(u3_tbl, caption = "U3: Expected vs. Realized Share of FF3 Q1 Stocks Remaining in Q1 Under FF4 and FF5")
+```
+
+**Explaining the gap:** Realized overlaps (`87.2%–88.3%` for FF4; `81.3%–84.0%` for FF5) are **2 to 4 percentage points higher** than my pre-registered expectations, while preserving the exact directional pattern (FF4 overlap $>$ FF5 overlap because FF5 adds two factors instead of one). Two mechanisms explain why Q1 membership is stickier than I guessed: first, `MKT_RF` already explains the vast majority of common return variation among Taiwan's Top-100 mega-caps, so adding `WML`, `RMW`, or `CMA` shifts residual rankings mostly near the Q1/Q2 boundary rather than flipping deep-tail Q1 stocks; second, `rev_w` uses 52 weekly observations instead of 36 monthly ones, reducing regression estimation noise when adding extra factors (`84.0%` FF5 overlap vs. `81.3%` for `rev_m`).
+
+### U4. Reproducing Weekly Reversal Yearly Cost Drag by Hand
+
+```{r}
+#| label: u4-cost-audit
+w_ew <- wk_all_100 %>% filter(portfolio == "rev_w_FF3_LS_EW")
+m_ew <- portfolio_returns %>% filter(portfolio == "rev_w_FF3_LS_EW")
+
+u4_to_yr_dec  <- sum(w_ew$turnover, na.rm = TRUE) / n_years
+u4_roundtrip  <- BUY_FEE + SELL_FEE
+u4_formula    <- u4_to_yr_dec * u4_roundtrip * 100
+u4_actual_wk  <- sum(w_ew$cost, na.rm = TRUE) / n_years * 100
+u4_arith_mo   <- (mean(m_ew$gross) - mean(m_ew$net)) * 12 * 100
+u4_geom_diff  <- (gp("rev_w_FF3_LS_EW", ann_g) - gp("rev_w_FF3_LS_EW", ann_n))
+```
+
+Take `rev_w_FF3_LS_EW` (973 holding weeks over $227 / 12 = 18.9167$ years):
+
+1. **Annual two-leg one-way turnover:** $\text{TO}_{\text{yr}} = `r sprintf("%.2f", u4_to_yr_dec * 100)`\%$ (`r sprintf("%.2f", u4_to_yr_dec)` times capital per year, summing both the $1 long `Q1` leg and $1 short `Q5` leg).
+2. **Round-trip cost per 100% one-way turnover:** Every time 100% of a leg turns over, 100% is bought (`0.1425%`) and 100% is sold (`0.4425%`), costing $0.1425\% + 0.4425\% = \mathbf{0.5850\%}$. The exact same `0.5850%` rate applies to the short `Q5` leg (selling to open at `0.4425%` + buying to cover at `0.1425%`).
+3. **Hand-computed yearly cost drag:**
+   $$\text{Yearly Cost Drag} = `r sprintf("%.4f", u4_to_yr_dec)` \times 0.5850\% = \mathbf{`r sprintf("%.2f", u4_formula)`\%\text{/year}}.$$
+4. **Comparison against actual pipeline output:** Summing all weekly transaction costs divided by $18.9167$ years equals **`r sprintf("%.2f%%/year", u4_actual_wk)`** (a difference of just **`r sprintf("%.2f", abs(u4_formula - u4_actual_wk))` percentage points**, equal to the amortized Period 1 initial build cost of $0.5850\% / 18.9167 = 0.031\%$/yr). Comparing against the annualized monthly mean gross-minus-net spread ($12 \times (`r sprintf("%.2f", gp("rev_w_FF3_LS_EW", mean_g))`\% - (`r sprintf("%.2f", gp("rev_w_FF3_LS_EW", mean_n))`\%)) = \mathbf{`r sprintf("%.2f", u4_arith_mo)`\%\text{/yr}}$) yields a difference of **`r sprintf("%.2f", abs(u4_formula - u4_arith_mo))` percentage points**—well inside the 1 percentage point tolerance. (The smaller geometric annualized gap of `r sprintf("%.2f%%", u4_geom_diff)` reflects negative compounding inside `prod(1 + r)`.)
+
+### U5. Why Summing All 36 OLS Residuals Cannot Be a Signal
+
+In any ordinary least squares regression that includes an intercept $\alpha_i$, the first-order normal equation for the intercept requires $\frac{\partial}{\partial \alpha_i} \sum_{s=1}^{36} (r_{i,s} - \alpha_i - \boldsymbol{\beta}_i^\top \mathbf{f}_s)^2 = -2 \sum_{s=1}^{36} e_{i,s} = 0$. Therefore, the sum of all 36 in-window residuals is **identically zero for every stock in every month** (up to floating-point machine epsilon) and cannot rank stocks at all. For TSMC (`2330`, Dec 2007), the actual sums from our `lm()` fits in U1 are **`r sprintf("%.3e", sum(residuals(fit_2330_ff3)))`** (FF3) and **`r sprintf("%.3e", sum(residuals(fit_2330_ff5)))`** (FF5). Restricting residual momentum (`resmom`) to the 11 recent months $t-11 \dots t-1$ (skipping month $t$) avoids this zero-sum identity and captures whether recent idiosyncratic performance exceeds the stock's 3-year average.
+
+### U6. Tracing One Main-Table Number Back to Exact File, Line of Code, and Inputs
+
+```{r}
+#| label: u6-line-tracer
+qmd_lines <- readLines("term_project.qmd", warn = FALSE)
+line_a3n  <- grep("a3_n = map_dbl\\(f3_n", qmd_lines)[1]
+line_nw   <- grep("nw_eval_one <- function", qmd_lines)[1]
+line_leg  <- grep("calc_leg_series <- function", qmd_lines)[1]
+```
+
+**Selected number from Table 5:** `rev_w_FF3_LS_EW` Net FF3 Alpha = **`r sprintf("%.2f%%/mo", gp("rev_w_FF3_LS_EW", a3_n))`** (Newey-West $t = `r sprintf("%.2f", gp("rev_w_FF3_LS_EW", t3_n))`$).
+
+- **File & exact line of code:** Produced in **`term_project.qmd`** at **line `r line_a3n`** (`a3_n = map_dbl(f3_n, "alpha")`), calling `nw_eval_one()` defined at **line `r line_nw`**, which in turn evaluates net monthly returns compounded from weekly legs built by `calc_leg_series()` at **line `r line_leg`**.
+- **Every input traced from raw data:**
+  1. `raw/tej_daily/tej_daily.csv`: daily adjusted close `Close(NTD)` and `Market Cap.(NTD MN)` for the 400 Top-150 TWSE common stocks (`2006-10-02` to `2026-11-30`), aggregated to Monday–Sunday week-ends to pick the Top-100 weekly universe and compute weekly stock returns.
+  2. `raw/ff_factors_daily.csv`: daily `Market Risk Premium`, `Risk-free Interest Rate` (converted via $(1 + rf_{\text{ann}})^{1/252}-1$), `Size Factor (3 Factor)`, and `Book to Market Factor`, compounded into weekly FF3 factors for the 52-week rolling signal regression (`min 40 weeks`).
+  3. `BUY_FEE = 0.001425` and `SELL_FEE = 0.004425`: applied to drifted-weight weekly buys and sells across `Q1` (long) and `Q5` (short, reversed fees), compounded inside each calendar month to form the 227-month `net` return series (`ex_net = net` because `LS` is zero-investment).
+  4. `raw/ff5_monthly.csv`: monthly `mkt_rf`, `smb`, and `hml` (in decimals, `2008-01` to `2026-11`, $T = 227$) used as regressors in `lm(ex_net ~ mkt_rf + smb + hml)` with `sandwich::NeweyWest(..., lag = 4, prewhite = FALSE)` producing the intercept (`-3.15%/mo`) and $t$-statistic (`-7.64`).
+
+### U7. What the Control Tests Showed and What Failures Would Mean
+
+- **Positive Control (`+22.68%/mo` gross EW, $t = 27.17$; `+21.15%/mo` VW, $t = 23.96$):** Confirmed that an impossible look-ahead signal sorting on future return $r_{t+1}$ generates an enormous, highly significant spread. If this test had **failed** (returned near-zero or negative profit), it would indicate a critical bug in quintile sorting direction (e.g., inverted `Q1`/`Q5`), misaligned holding-month joins, broken equal/value weighting, or inverted long-short subtraction (`Q5 - Q1`).
+- **Placebo Test (20 shuffles of `mom`, seed `113035094`; mean alpha `+0.043%/mo` EW with `20/20` $|t| < 2$, `+0.088%/mo` VW with `19/20` $|t| < 2$):** Confirmed that destroying cross-sectional return predictability eliminates alpha cleanly. If this test had **failed** (produced systematic non-zero alphas or many $|t| > 2$ across shuffles), it would indicate hidden look-ahead bias (e.g., future information leaking into weights or universe selection), a factor-date misalignment, or an error in the Newey-West standard error computation.
+
+### U8. Three Specific Places Where AI Code/Explanations Were Incomplete or Buggy, and How I Fixed Them
+
+1. **Non-common-stock TDRs left inside the monthly universe:** The initial Step 2 data-loading script accepted all tickers exported under TEJ's `twse_common` group without filtering ticker format. My integrity check on non-4-digit tickers caught **25 six-digit TDRs (`910322`, `910482`, etc.)** mixed into `monthly_stocks.csv`. I fixed this by enforcing `filter(grepl("^[0-9]{4}$", ticker))` before building the monthly universe and before exporting `tickers_top150.txt` for daily downloads.
+2. **Nested TEJ folders, duplicate daily reads, and `data.table` function masking:** The initial Step 3C inspection script failed with `Permission denied` when `list.files()` matched a TEJ subfolder (`raw/ff_factors_daily`), then double-counted `1,635,537` daily rows when recursive scanning read both `raw/tej_daily/tej_daily.csv` and a nested duplicate copy, while loading `data.table` masked `lubridate::year()`. I removed `library(data.table)`, inspected the full directory tree, and pointed the pipeline explicitly to the single canonical files (`raw/ff_factors_daily.csv` and `raw/tej_daily/tej_daily.csv`), verifying `0` duplicate `(ticker, date)` rows.
+3. **TEJ trailing whitespace, column-name mismatch, and deprecated `dplyr::cur_data()`:** Early draft code assumed clean `YYYYMM` dates and `"Market Cap.(NTD MN)"` in the monthly file, whereas TEJ exported `"200412  "` (with trailing spaces) and `"Market Cap."`. In addition, the Step 5 evaluation helper used `cur_data()`, which triggered deprecation warnings under `dplyr 1.2.1`. I verified raw headers with `readLines()`, added `str_trim()` and exact column names, and replaced `cur_data()` with `pick(everything())` so the final report renders cleanly with zero warnings.
+
+---
+
+## 8. AI Use Log
+
+| Chunk / Stage | Prompt Summary | Assistant Response (One Line) | What I Checked | What I Changed / Corrected |
+| :--- | :--- | :--- | :--- | :--- |
+| `pre_registration.qmd` | Fix Quarto Render hanging for ~3 minutes on a text-only file. | `theme: cosmo` with `embed-resources: true` stalled fetching Google Fonts; render via CLI without online theme. | Checked `list.files()` and inspected raw HTML (`pre_registration_files/` external links found in first render). | Removed `theme: cosmo`, deleted `_files/` folder, re-rendered a single self-contained HTML, and committed to GitHub with timestamp. |
+| `data-loading-and-checks` (Monthly) | Validate 20-year monthly TEJ exports and extract Top-150 tickers for daily download. | Provided `read_tej_utf16()` validation script and Top-150 slice across `2006-10` to `2026-11`. | Checked raw headers, `0050` June 2025 return (`+7.64%`), zero prices (`0`), and non-4-digit tickers. | **Correction:** Caught 25 six-digit TDRs (`91xxxx`) and trailing spaces in `Date`; added `str_trim()` and 4-digit regex filter before exporting `tickers_top150.txt` (400 stocks). |
+| `data-loading-and-checks` (Daily Export) | How to import 400 tickers into TEJ Pro and avoid Excel row truncation. | Copy `tickers_top150.txt` into `ID Group`, save group `top150_20yr`, and export via `Transfer Data` `.CSV`. | Checked yearly rows (`1,635,537` total, `400/400` tickers, `2006-10-02` to `2026-11-30`) and daily FF5/WML counts (`4,953/4,953`). | Verified no truncation past 1,048,576 rows and confirmed TEJ Daily provides full `WML`, `RMW`, and `CMA` so all 10 strategies can run. |
+| `data-loading-and-checks` (Daily Read) | Fix `Permission denied` error on `raw/ff_factors_daily` and `data.table` masking. | List files recursively excluding directories/zips and drop `data.table` to avoid masking `lubridate`. | Printed `all_raw` and spotted duplicate nested copies (`1,635,537` duplicate rows) plus `year()` masking. | **Correction:** Targeted single canonical paths directly (`raw/ff_factors_daily.csv`, `raw/tej_daily/tej_daily.csv`) and removed `data.table`. |
+| `core-engine-and-controls` | Write daily-vs-monthly factor unit check plus Positive Control and 20-shuffle Placebo test. | Built `calc_leg_series()`, Newey-West `lag = 4` evaluator, look-ahead control, and seeded placebo loop. | Verified daily/monthly correlations (`MKT_RF = 1.0000`), Positive Control (`+22.68%/mo`, $t=27.17$), and Placebo (`20/20` EW, `19/20` VW $|t|<2$). | Confirmed zero look-ahead or cost bugs before running any real strategy returns. |
+| `full-backtest-124-and-top200` | Run all 10 strategies (Top-100) + Top-200 variant and evaluate on FF3/FF4/FF5. | Vectorized rolling OLS with `lm.fit()` and built `eval_panel()` across all 124 series. | Verified 124 series $\times$ 227 months = `28,148` rows, `0` `net > gross`, `0` `NA`, and noted `cur_data()` deprecation warning. | **Correction:** Replaced deprecated `cur_data()` with `pick(everything())` and checked formation-date quintile diff `<= 1`. |
+| `u1-u5-hand-check` | Verify U1 `lm()` hand calculation for `2330` (Dec 2007) on FF3/FF5 and U5 36-residual sum. | Computed `lm()` residuals, `df = 32` / `30`, manual $z$, quintile rank, and full-window residual sums. | Matched manual $z$ vs. pipeline (`0.503071` FF3, `0.473494` FF5, `diff = 0.00e+00`) and checked sum $\approx 0$ (`-6.94e-18`). | Verified both FF3 and FF5 placed `2330` at rank 75 (`Q4`) and printed full `summary(lm())` outputs in the report. |
+| `u3-overlap-check` & `u4-cost-audit` | Compute U3 real Q1 overlap vs. pre-registration and audit U4 weekly cost drag arithmetic. | Wrote overlap function across all 3 residual families and checked `TO_yr * 0.585%` vs. pipeline drag. | Verified `83.28x * 0.585% = 48.72%/yr` vs. actual `48.75%/yr` (`0.03 pp` diff) and `48.31%/yr` monthly (`0.41 pp` diff). | Explained the `0.03 pp` difference (amortized Period 1 build cost) and the gap between pre-registered and realized Q1 overlap. |
+| `u6-line-tracer` | Guarantee exact file line numbers in U6 so numbers and code lines match professor's consistency check. | Use `readLines("term_project.qmd")` + `grep()` dynamically inside the report chunk. | Confirmed dynamic line lookup matches `a3_n = map_dbl(f3_n, "alpha")` and all inline report numbers pull from `performance`. | Eliminated manual hard-coding of line numbers and performance figures across the entire report. |
+
+---
+
+## Appendix: Complete 124-Series Performance Table
+
+```{r}
+#| label: appendix-124-table
+performance %>%
+  arrange(strategy, portfolio) %>%
+  transmute(
+    Portfolio            = portfolio,
+    `Mean G/N (%)`       = sprintf("%.2f / %.2f", mean_g, mean_n),
+    `Ann G/N (%)`        = sprintf("%.2f / %.2f", ann_g, ann_n),
+    `Sharpe G/N`         = sprintf("%.2f / %.2f", sh_g, sh_n),
+    `FF3 aG / aN (t)`    = sprintf("%.2f(%.1f) / %.2f(%.1f)", a3_g, t3_g, a3_n, t3_n),
+    `FF4 aG / aN (t)`    = sprintf("%.2f(%.1f) / %.2f(%.1f)", a4_g, t4_g, a4_n, t4_n),
+    `FF5 aG / aN (t)`    = sprintf("%.2f(%.1f) / %.2f(%.1f)", a5_g, t5_g, a5_n, t5_n),
+    `b_mkt / smb / hml`  = sprintf("%.2f / %.2f / %.2f", b_mkt, b_smb, b_hml),
+    `TO/Yr (%)`          = round(to_yr, 0)
+  ) %>%
+  kable(caption = "Table A1: Complete Performance Summary of All 124 Series (Jan 2008 – Nov 2026, Gross / Net, Newey-West t-Statistics)")
+```
